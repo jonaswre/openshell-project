@@ -1,0 +1,316 @@
+//! Black-box tests: sbx command lines against the osbx binary and a fake,
+//! stateful `openshell` that records its argv.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+struct Env {
+    root: PathBuf,
+}
+
+const FAKE: &str = r#"#!/bin/sh
+# Fake openshell: sandboxes are files in $ROOT/sb holding their phase.
+ROOT='@ROOT@'
+printf '%s\n' "$*" >> "$ROOT/log"
+mkdir -p "$ROOT/sb" "$ROOT/prov"
+case "$1 $2" in
+  "sandbox create")
+    shift 2; name=""
+    while [ $# -gt 0 ]; do [ "$1" = "--name" ] && name="$2"; shift; done
+    echo Ready > "$ROOT/sb/$name"; exit 0 ;;
+  "sandbox get")
+    [ -f "$ROOT/sb/$3" ] || { echo "not found" >&2; exit 1; }
+    printf '{"name":"%s","phase":"%s"}\n' "$3" "$(cat "$ROOT/sb/$3")"; exit 0 ;;
+  "sandbox list")
+    printf '{"sandboxes":['; sep=""
+    for f in "$ROOT"/sb/*; do [ -f "$f" ] || continue
+      printf '%s{"name":"%s","phase":"%s","labels":{"osbx.managed":"true"}}' "$sep" "$(basename "$f")" "$(cat "$f")"; sep=","
+    done; printf ']}\n'; exit 0 ;;
+  "sandbox delete") rm -f "$ROOT/sb/$3"; exit 0 ;;
+  "sandbox stop") echo Stopped > "$ROOT/sb/$3"; exit 0 ;;
+  "sandbox start") echo Ready > "$ROOT/sb/$3"; exit 0 ;;
+  "sandbox exec")
+    [ -f "$ROOT/exit" ] && exit "$(cat "$ROOT/exit")"; exit 0 ;;
+  "provider list") ls "$ROOT/prov"; exit 0 ;;
+  "provider create")
+    shift 2
+    while [ $# -gt 0 ]; do [ "$1" = "--name" ] && touch "$ROOT/prov/$2"; shift; done
+    printf 'ANTHROPIC_API_KEY=%s\n' "$ANTHROPIC_API_KEY" >> "$ROOT/env"; exit 0 ;;
+  "provider delete") rm -f "$ROOT/prov/$3"; exit 0 ;;
+esac
+exit 0
+"#;
+
+impl Env {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("osbx-cli-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("ws/my_proj")).unwrap();
+        std::fs::create_dir_all(root.join("ws/docs")).unwrap();
+        let fake = root.join("bin/openshell");
+        std::fs::write(&fake, FAKE.replace("@ROOT@", &root.display().to_string())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Env { root }
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_osbx"));
+        c.args(args)
+            .current_dir(self.ws())
+            .env("OSBX_OPENSHELL", self.root.join("bin/openshell"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("HOME", &self.root)
+            // No GPUs and no docker image checks in tests.
+            .env("OSBX_GPUS", "none")
+            .env_remove("OSBX_IMAGE")
+            .env_remove("OSBX_GATEWAY")
+            .env_remove("OSBX_DEBUG")
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn osbx(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.osbx(args);
+        assert!(o.status.success(), "osbx {args:?} failed: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn live_mounts(&self) {
+        self.ok(&["gateway-config", "--bind-mounts"]);
+    }
+
+    fn ws(&self) -> PathBuf {
+        std::fs::canonicalize(self.root.join("ws/my_proj")).unwrap()
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("log")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    fn find(&self, prefix: &str) -> String {
+        self.log().into_iter().rfind(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("no `{prefix}` in {:#?}", self.log()))
+    }
+
+    fn clear_log(&self) {
+        let _ = std::fs::remove_file(self.root.join("log"));
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn p(x: &Path) -> String {
+    x.display().to_string()
+}
+
+#[test]
+fn run_mounts_cwd_at_host_path_and_execs_agent() {
+    let e = Env::new("run");
+    e.live_mounts();
+    let docs = std::fs::canonicalize(e.root.join("ws/docs")).unwrap();
+    let ro = format!("{}:ro", p(&docs));
+    e.ok(&["run", "claude", ".", &ro, "-m", "8g", "--cpus", "0", "-e", "A=1", "--", "-c"]);
+    let create = e.find("sandbox create");
+    assert!(create.contains("--name claude-my-proj --from osbx/gpu-agent:latest --detach"), "{create}");
+    assert!(create.contains("--memory 8Gi"), "{create}");
+    assert!(!create.contains("--cpu"), "{create}");
+    assert!(!create.contains("--gpu"), "{create}");
+    assert!(create.contains("--env A=1"), "{create}");
+    let ws = p(&e.ws());
+    assert!(create.contains(&format!(r#""source":"{ws}","target":"{ws}","type":"bind""#)), "{create}");
+    assert!(create.contains(&format!(r#""read_only":true,"source":"{}","target":"{}""#, p(&docs), p(&docs))), "{create}");
+    // The rendered policy grants the workspace paths.
+    let pol = std::fs::read_to_string(e.root.join("state/osbx/policies/claude-my-proj.yaml")).unwrap();
+    assert!(pol.contains(&ws) && pol.contains(&p(&docs)) && pol.contains("api.anthropic.com"), "{pol}");
+    let exec = e.find("sandbox exec");
+    assert_eq!(exec, format!("sandbox exec --name claude-my-proj --workdir {ws} --env A=1 -- claude --dangerously-skip-permissions -c"));
+    // Not detached: the sandbox stops when the session ends (sbx).
+    assert_eq!(e.find("sandbox stop"), "sandbox stop claude-my-proj");
+}
+
+#[test]
+fn run_reattaches_by_name_without_agent() {
+    let e = Env::new("reattach");
+    e.live_mounts();
+    e.ok(&["create", "--name", "my.proj", "shell", "."]);
+    let id = e.find("sandbox create").split_whitespace().nth(3).unwrap().to_string();
+    assert!(id.starts_with("my-proj-") && id.len() <= 19, "{id}");
+    e.clear_log();
+    e.ok(&["run", "--name", "my.proj", "--", "-c", "echo hi"]);
+    assert!(!e.log().iter().any(|l| l.starts_with("sandbox create")), "{:?}", e.log());
+    assert!(e.find("sandbox exec").ends_with("-- bash -l -c echo hi"), "{}", e.find("sandbox exec"));
+    // Names map consistently on every command.
+    e.ok(&["stop", "my.proj"]);
+    assert_eq!(e.find("sandbox stop"), format!("sandbox stop {id}"));
+    // A mismatched agent is refused.
+    assert!(!e.osbx(&["run", "claude", "--name", "my.proj"]).status.success());
+}
+
+#[test]
+fn create_without_path_has_no_workspace() {
+    let e = Env::new("nows");
+    let out = e.ok(&["create", "codex"]);
+    assert_eq!(out.trim(), "codex-sandbox");
+    let create = e.find("sandbox create");
+    assert!(!create.contains("--driver-config-json") && !create.contains("upload"), "{create}");
+    e.ok(&["exec", "codex-sandbox", "pwd"]);
+    assert!(e.find("sandbox exec").contains("--workdir /sandbox --no-tty -- pwd"));
+}
+
+#[test]
+fn copy_mode_without_bind_mounts() {
+    let e = Env::new("copy");
+    e.ok(&["create", "claude", "."]);
+    let up = e.find("sandbox upload");
+    assert_eq!(up, format!("sandbox upload claude-my-proj {} /sandbox/my_proj", p(&e.ws())));
+}
+
+#[test]
+fn exec_docker_style() {
+    let e = Env::new("exec");
+    e.ok(&["create", "shell"]);
+    e.ok(&["exec", "-it", "-e", "X=1", "shell-sandbox", "bash", "-c", "echo $X"]);
+    assert_eq!(e.find("sandbox exec"), "sandbox exec --name shell-sandbox --workdir /sandbox --tty --env X=1 -- bash -c echo $X");
+    // Exit status is the command's.
+    std::fs::write(e.root.join("exit"), "3").unwrap();
+    assert_eq!(e.osbx(&["exec", "shell-sandbox", "false"]).status.code(), Some(3));
+    // 125 when the sandbox does not exist; root is refused.
+    assert_eq!(e.osbx(&["exec", "nope", "true"]).status.code(), Some(125));
+    assert_eq!(e.osbx(&["exec", "-u", "root", "shell-sandbox", "id"]).status.code(), Some(125));
+}
+
+#[test]
+fn ls_stop_rm_prune() {
+    let e = Env::new("ls");
+    e.ok(&["create", "shell"]);
+    e.ok(&["create", "--name", "two", "codex"]);
+    assert_eq!(e.ok(&["ls", "-q"]), "shell-sandbox\ntwo\n");
+    let v: serde_json::Value = serde_json::from_str(&e.ok(&["ls", "--json"])).unwrap();
+    assert_eq!(v[1]["name"], "two");
+    assert_eq!(v[1]["status"], "running");
+    e.ok(&["stop", "two"]);
+    assert!(e.ok(&["ls"]).lines().any(|l| l.starts_with("two") && l.contains("stopped")));
+    // rm needs confirmation: non-interactive without --force fails.
+    assert!(!e.osbx(&["rm", "shell-sandbox"]).status.success());
+    assert!(e.ok(&["prune", "--dry-run"]).contains("two"));
+    e.ok(&["prune", "-f"]);
+    assert_eq!(e.ok(&["ls", "-q"]), "shell-sandbox\n");
+    e.ok(&["rm", "-f", "shell-sandbox"]);
+    assert_eq!(e.ok(&["ls", "-q"]), "");
+}
+
+#[test]
+fn ports_and_flags_are_validated() {
+    let e = Env::new("flags");
+    assert!(!e.osbx(&["create", "claude", "-m", "256m"]).status.success());
+    assert!(!e.osbx(&["create", "--name", "bad_name", "claude"]).status.success());
+    assert!(!e.osbx(&["create", "claude", "-p", "9090/udp"]).status.success());
+    assert!(!e.osbx(&["run", "nope"]).status.success());
+    let o = e.osbx(&["--cloud", "ls"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Cloud"));
+    assert!(!e.osbx(&["create", "claude", "--kit", "./k"]).status.success());
+}
+
+#[test]
+fn policy_rules_render_into_running_sandboxes() {
+    let e = Env::new("policy");
+    e.ok(&["create", "shell"]);
+    let ids = e.ok(&["policy", "allow", "network", "api.example.com,*.cdn.example.com"]);
+    assert_eq!(ids.lines().count(), 2);
+    assert!(e.find("policy set").starts_with("policy set shell-sandbox --policy "));
+    let pol = std::fs::read_to_string(e.root.join("state/osbx/policies/shell-sandbox.yaml")).unwrap();
+    assert!(pol.contains("api.example.com") && pol.contains("*.cdn.example.com"), "{pol}");
+    // sbx deny adds a rule; the opposite rule in the same scope is refused.
+    assert!(!e.osbx(&["policy", "deny", "network", "api.example.com"]).status.success());
+    e.ok(&["policy", "deny", "network", "--sandbox", "shell-sandbox", "x.cdn.example.com"]);
+    let pol = std::fs::read_to_string(e.root.join("state/osbx/policies/shell-sandbox.yaml")).unwrap();
+    assert!(pol.contains("deny_rules"), "{pol}");
+    assert_eq!(e.osbx(&["policy", "check", "network", "--sandbox", "shell-sandbox", "x.cdn.example.com"]).status.code(), Some(1));
+    assert_eq!(e.ok(&["policy", "check", "network", "https://api.example.com/v1"]).trim(), "allowed");
+    assert!(e.ok(&["policy", "ls", "--wide"]).contains("api.example.com"));
+    e.ok(&["policy", "rm", "network", "--resource", "api.example.com"]);
+    assert!(!e.ok(&["policy", "ls", "--json"]).contains("\"api.example.com\""));
+}
+
+#[test]
+fn secret_value_never_on_argv() {
+    let e = Env::new("secret");
+    let mut c = e.cmd(&["secret", "set", "anthropic", "-t", "sk-test-123"]);
+    assert!(c.status().unwrap().success());
+    let create = e.find("provider create");
+    assert_eq!(create, "provider create --name osbx-anthropic --type osbx-anthropic --credential ANTHROPIC_API_KEY");
+    assert!(!e.log().iter().any(|l| l.contains("sk-test-123")));
+    assert_eq!(std::fs::read_to_string(e.root.join("env")).unwrap().trim(), "ANTHROPIC_API_KEY=sk-test-123");
+    assert_eq!(e.ok(&["secret", "ls", "-q"]).trim(), "anthropic");
+    // New sandboxes get global secrets.
+    e.ok(&["create", "claude"]);
+    assert!(e.find("sandbox create").contains("--provider osbx-anthropic"));
+}
+
+#[test]
+fn dry_run_changes_nothing() {
+    let e = Env::new("dry");
+    let o = e.osbx(&["--osbx-dry-run", "create", "claude", "."]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("+ "));
+    assert!(!e.log().iter().any(|l| l.starts_with("sandbox create")));
+    assert!(!e.root.join("state/osbx/sandboxes").exists());
+}
+
+#[test]
+fn settings_and_completion() {
+    let e = Env::new("settings");
+    e.ok(&["settings", "set", "sandbox.image", "my/img:1"]);
+    assert_eq!(e.ok(&["settings", "get", "sandbox.image"]).trim(), "my/img:1");
+    e.ok(&["create", "shell"]);
+    assert!(e.find("sandbox create").contains("--from my/img:1"));
+    e.ok(&["settings", "unset", "sandbox.image"]);
+    assert!(e.ok(&["completion", "bash"]).contains("osbx"));
+}
+
+#[test]
+fn env_file_creates_and_removes() {
+    let e = Env::new("envfile");
+    std::fs::write(
+        e.ws().join("sbxenv.yaml"),
+        r#"schemaVersion: "1"
+agent: codex
+workspace: .
+args:
+  level: { default: low }
+env: { LEVEL: "${{ env.args.level }}" }
+sandboxOptions: { memory: 1g, cpus: 2 }
+secrets:
+  openai: { value: sk-env }
+lifecycle:
+  postCreate:
+    - command: echo "$SBX_LIFECYCLE_PHASE $SBX_SANDBOX_NAME" > hook.txt
+  preRemove:
+    - command: echo removed >> hook.txt
+"#,
+    )
+    .unwrap();
+    assert!(!e.osbx(&["env", "create"]).status.success(), "needs --force without a terminal");
+    e.ok(&["env", "create", "-f", "--env-arg", "level=high"]);
+    let create = e.find("sandbox create");
+    assert!(create.contains("--name codex-my-proj") && create.contains("--cpu 2 --memory 1Gi"), "{create}");
+    assert!(create.contains("--env LEVEL=high"), "{create}");
+    assert_eq!(e.find("provider create"), "provider create --name osbx-openai--codex-my-proj --type osbx-openai --credential OPENAI_API_KEY");
+    assert_eq!(std::fs::read_to_string(e.ws().join("hook.txt")).unwrap().trim(), "postCreate codex-my-proj");
+    e.ok(&["env", "exec", "--env-arg", "level=high", "--", "ls", "-la"]);
+    assert!(e.find("sandbox exec").ends_with("-- ls -la"));
+    e.ok(&["env", "rm", "-f", "--env-arg", "level=high"]);
+    assert_eq!(e.find("sandbox delete"), "sandbox delete codex-my-proj");
+    assert!(std::fs::read_to_string(e.ws().join("hook.txt")).unwrap().contains("removed"));
+}

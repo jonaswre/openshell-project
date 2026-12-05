@@ -1,0 +1,35 @@
+# osbx base sandbox policy (OpenShell policy schema v1).
+#
+# Filesystem: system paths are read-only; /sandbox (the agent's home) and
+# /tmp are read-write. osbx adds each workspace's in-sandbox path at create
+# time (read-write, or read-only for `PATH:ro`). OpenShell adds NVIDIA device
+# nodes (/dev/nvidia*) at runtime when the sandbox requests a GPU.
+#
+# Network: osbx renders `network_policies` from its sbx-style rule store
+# (`osbx policy ls`): the global preset (`osbx policy init`), global rules and
+# sandbox-scoped rules. Anything not allowed is denied.
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /bin
+    - /sbin
+    - /usr
+    - /lib
+    - /lib64
+    - /etc
+    - /opt
+    - /proc
+    - /var/log
+    - /dev/urandom
+  read_write:
+    - /sandbox
+    - /tmp
+    - /dev/null
+    - /dev/shm
+
+landlock:
+  compatibility: best_effort
+
+network_policies: {}

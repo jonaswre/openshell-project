@@ -1,0 +1,12 @@
+# Written by `osbx gateway-config`. OpenShell gateway drop-in config:
+# merged over ~/.config/openshell/gateway.toml. Restart the gateway after
+# changing it (systemctl --user restart openshell-gateway).
+[openshell]
+version = 2
+
+[openshell.drivers.docker]
+# osbx passes {"docker":{"cdi_devices":[...],"mounts":[...]}} to pin GPUs and
+# to bind-mount workspaces.
+allow_driver_config = true
+# Keep /sandbox across `osbx stop` / `osbx start`.
+persist_workspace = true

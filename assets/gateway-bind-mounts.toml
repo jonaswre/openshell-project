@@ -1,0 +1,8 @@
+
+# osbx: live workspace bind mounts (like Docker sbx). This exposes the
+# mounted host directory to the sandbox and bypasses OpenShell workspace
+# isolation for that directory only.
+enable_bind_mounts = true
+
+[openshell.drivers.docker.resource_admission]
+enabled = false
