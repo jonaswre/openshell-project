@@ -76,12 +76,20 @@ RUN set -eux; \
     if getent passwd "${UID}" >/dev/null; then userdel "$(getent passwd "${UID}" | cut -d: -f1)"; fi; \
     useradd -u "${UID}" -g "${GID}" -d /sandbox -M -s /bin/bash agent; \
     install -d -o "${UID}" -g "${GID}" /sandbox; \
-    printf '%s\n' 'export PATH="$HOME/.local/bin:$PATH"' > /etc/profile.d/osbx.sh
+    printf '%s\n' 'export PATH="$HOME/.local/bin:$PATH"' > /etc/profile.d/osbx.sh; \
+    # Persistent environment (sbx's /etc/sandbox-persistent.sh, in the
+    # writable home): BASH_ENV loads it in non-interactive shells,
+    # CLAUDE_ENV_FILE before each Claude Code Bash call, these two in
+    # login and interactive shells.
+    printf '%s\n' '[ -r /sandbox/.sandbox-persistent.sh ] && . /sandbox/.sandbox-persistent.sh' > /etc/profile.d/zz-sandbox-persistent.sh; \
+    printf '%s\n' '[ -r /sandbox/.sandbox-persistent.sh ] && . /sandbox/.sandbox-persistent.sh' >> /etc/bash.bashrc
 
 LABEL org.opencontainers.image.title="osbx-gpu-agent" \
       org.opencontainers.image.description="CUDA agent image for osbx/OpenShell sandboxes"
 
-ENV HOME=/sandbox
+ENV HOME=/sandbox \
+    BASH_ENV=/sandbox/.sandbox-persistent.sh \
+    CLAUDE_ENV_FILE=/sandbox/.sandbox-persistent.sh
 USER ${UID}:${GID}
 WORKDIR /sandbox
 CMD ["/bin/bash", "-l"]

@@ -6,6 +6,7 @@ mod assets;
 mod bridge;
 mod cli;
 mod commands;
+mod context;
 mod envfile;
 mod gateway;
 mod gpu;

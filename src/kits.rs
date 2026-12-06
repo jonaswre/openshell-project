@@ -74,6 +74,18 @@ pub struct Kit {
 
 /// Is `s` a kit reference rather than an agent or sandbox name? Bare names
 /// keep their agent/sandbox meaning (sbx).
+/// A reference that still resolves from another directory: local kit paths
+/// become absolute (sandbox records outlive the shell's working directory).
+pub fn stable_reference(r: &str) -> String {
+    let p = std::path::Path::new(r);
+    if !r.starts_with("git+") && p.exists() {
+        if let Ok(abs) = std::fs::canonicalize(p) {
+            return abs.to_string_lossy().into_owned();
+        }
+    }
+    r.to_string()
+}
+
 pub fn is_reference(s: &str) -> bool {
     s.starts_with("./")
         || s.starts_with("../")
@@ -780,6 +792,25 @@ pub struct Credential {
     pub oauth_only: bool,
 }
 
+/// One agent-context@1/@2 declaration.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ContextEntry {
+    pub kit: String,
+    pub description: String,
+    pub workload: bool,
+    pub version: u8,
+    /// Profile file the agent reads (with `directory`: an explicit profile).
+    pub filename: Option<String>,
+    pub directory: Option<String>,
+    /// Inline body.
+    pub content: Option<String>,
+    /// Staged body (an in-image path).
+    pub content_file: Option<String>,
+    /// Loaded into every profile (workloads, `delivery: inline`) rather than
+    /// indexed for reading on demand.
+    pub inline: bool,
+}
+
 /// What a composition asks osbx to do.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Plan {
@@ -793,8 +824,7 @@ pub struct Plan {
     pub install_hooks: Vec<Hook>,
     pub startup: Vec<Hook>,
     pub files: Vec<KitFile>,
-    /// (kit, filename, directory, content)
-    pub context: Vec<(String, Option<String>, Option<String>, String)>,
+    pub context: Vec<ContextEntry>,
     pub ports: Vec<u16>,
     /// (host port, sandbox port)
     pub host_ports: Vec<(u16, u16)>,
@@ -957,8 +987,33 @@ pub fn plan(kits: &[Kit], given: &[(Option<String>, String, String)], primary_ag
                     }
                 }
                 "agent-context@1" | "agent-context@2" => {
-                    if let Some(content) = cfg["content"].as_str().filter(|c| !c.trim().is_empty()) {
-                        p.context.push((k.name.clone(), cfg["filename"].as_str().map(String::from), cfg["directory"].as_str().map(String::from), content.to_string()));
+                    let version = if short.ends_with("@2") { 2 } else { 1 };
+                    let delivery = cfg["delivery"].as_str().unwrap_or("progressive");
+                    if version == 2 && !matches!(delivery, "progressive" | "inline") {
+                        bail!("kit {}: agent-context@2 delivery must be progressive or inline, not {delivery:?}", k.name);
+                    }
+                    if version == 2 && cfg.get("contentFile").is_some() {
+                        bail!("kit {}: agent-context@2 takes its body in `content`, not `contentFile`", k.name);
+                    }
+                    let text = |f: &str| cfg[f].as_str().map(String::from).filter(|x| !x.trim().is_empty());
+                    if let Some(d) = text("directory") {
+                        if !d.starts_with('/') {
+                            bail!("kit {}: agent-context directory {d:?} must be absolute", k.name);
+                        }
+                    }
+                    let e = ContextEntry {
+                        kit: k.name.clone(),
+                        description: k.description.clone(),
+                        workload: k.kind == Kind::Workload,
+                        version,
+                        filename: text("filename"),
+                        directory: text("directory"),
+                        content: text("content"),
+                        content_file: text("contentFile"),
+                        inline: k.kind == Kind::Workload || delivery == "inline",
+                    };
+                    if e.filename.is_some() || e.content.is_some() || e.content_file.is_some() {
+                        p.context.push(e);
                     }
                 }
                 "host-mount@1" => p.host_mounts.push((k.reference.clone(), cfg["path"].as_str().context("host-mount@1 needs a path")?.into())),
@@ -1031,6 +1086,10 @@ pub fn plan(kits: &[Kit], given: &[(Option<String>, String, String)], primary_ag
             }
         }
     }
+    // A kit offering both agent-context versions is read through @2 (the
+    // spec's one-version runtime policy); kits on different versions compose.
+    let v2: Vec<String> = p.context.iter().filter(|e| e.version == 2).map(|e| e.kit.clone()).collect();
+    p.context.retain(|e| e.version == 2 || !v2.contains(&e.kit));
     Ok(p)
 }
 
@@ -1229,17 +1288,6 @@ pub fn parse_kit_args(flags: &[String], files: &[PathBuf]) -> Result<Vec<(Option
         push(a, "--kit-arg")?;
     }
     Ok(out)
-}
-
-/// The instruction file an agent reads, inside the sandbox (HOME=/sandbox).
-pub fn agent_context_file(agent: &str) -> &'static str {
-    match agent {
-        "claude" => "/sandbox/.claude/CLAUDE.md",
-        "codex" => "/sandbox/.codex/AGENTS.md",
-        "gemini" => "/sandbox/.gemini/GEMINI.md",
-        "copilot" => "/sandbox/.copilot/copilot-instructions.md",
-        _ => "/sandbox/AGENTS.md",
-    }
 }
 
 /// Shell script (run in the sandbox) writing one file with sbx semantics.

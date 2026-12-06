@@ -375,7 +375,67 @@ pub fn prepare(
     Ok(st)
 }
 
-fn exec_stdin(ctx: &Ctx, id: &str, argv: &[String], env: &[(String, String)], input: &[u8]) -> Result<()> {
+/// The agent context is guidance: a sandbox that cannot take it still works.
+fn agent_context(ctx: &Ctx, rec: &Record, st: &Setup) -> Result<()> {
+    if let Err(e) = write_agent_context(ctx, rec, st) {
+        eprintln!("osbx: warning: agent instructions not written: {e:#}");
+    }
+    Ok(())
+}
+
+/// sbx's agent context: every profile the agent reads gets the runtime
+/// guidance, the inline kit bodies and an index of the on-demand kit guides
+/// (agent-context@1/@2). Text outside the managed sections is kept.
+fn write_agent_context(ctx: &Ctx, rec: &Record, st: &Setup) -> Result<()> {
+    use crate::context::{self, Indexed, Inline};
+    let entries = &st.plan.context;
+    let home = if st.home.is_empty() { crate::plan::SANDBOX_ROOT } else { st.home.as_str() };
+    let profiles = context::profiles(entries, &rec.agent, home, st.osbx_base || st.kits.is_empty());
+    let read = |path: &str| -> Option<String> {
+        if ctx.os.dry_run {
+            return None;
+        }
+        ctx.os.stdout(&s(&["sandbox", "exec", "--name", &rec.id, "--no-tty", "--workdir", "/", "--", "cat", path])).ok()
+    };
+    let write = |path: &str, text: &str| -> Result<()> {
+        exec_stdin(ctx, &rec.id, &s(&["sh", "-c", "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"", "sh", path]), &[], text.as_bytes())
+            .with_context(|| format!("writing the agent context {path}"))
+    };
+    let mut inline = vec![];
+    for e in entries.iter().filter(|e| e.inline) {
+        let body = match (&e.content, &e.content_file) {
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(f)) => read(f),
+            _ => None,
+        };
+        if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
+            inline.push(Inline { kit: e.kit.clone(), body });
+        }
+    }
+    let guidance = context::guidance(&context::Facts::of(rec));
+    for profile in &profiles {
+        let dir = profile.rsplit_once('/').map(|(d, _)| d).unwrap_or("/");
+        let mut index = vec![];
+        for e in entries.iter().filter(|e| !e.inline) {
+            let path = match (&e.content, &e.content_file) {
+                (Some(c), _) => {
+                    let p = format!("{dir}/{}/{}.md", context::KITS_DIR, e.kit);
+                    write(&p, &format!("{}\n", c.trim_end()))?;
+                    p
+                }
+                // A staged body is read where the kit image put it.
+                (None, Some(f)) => f.clone(),
+                _ => continue,
+            };
+            index.push(Indexed { kit: e.kit.clone(), description: e.description.clone(), path });
+        }
+        let existing = read(profile).unwrap_or_default();
+        write(profile, &context::render(&existing, &guidance, &inline, &index))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_stdin(ctx: &Ctx, id: &str, argv: &[String], env: &[(String, String)], input: &[u8]) -> Result<()> {
     let mut a = s(&["sandbox", "exec", "--name", id, "--no-tty", "--workdir", "/"]);
     for (k, v) in env {
         a.extend(["--env".into(), format!("{k}={v}")]);
@@ -444,7 +504,7 @@ fn push_tree(ctx: &Ctx, id: &str, src: &std::path::Path, dest: &str) -> Result<(
 /// Kit steps inside the new sandbox.
 pub fn post_create(ctx: &Ctx, rec: &mut Record, st: &Setup) -> Result<()> {
     if st.kits.is_empty() {
-        return Ok(());
+        return agent_context(ctx, rec, st);
     }
     let p = &st.plan;
     // Host bridge (open-url, clipboard, ssh-agent) before any hook runs.
@@ -500,18 +560,7 @@ pub fn post_create(ctx: &Ctx, rec: &mut Record, st: &Setup) -> Result<()> {
         )
         .with_context(|| format!("kit {}: writing {path}", f.kit))?;
     }
-    // Agent context.
-    for (kit, filename, dir, content) in &p.context {
-        let path = match (filename, dir) {
-            (Some(f), Some(d)) => format!("{}/{f}", d.trim_end_matches('/')),
-            (Some(f), None) if !st.osbx_base => format!("{}/{f}", st.home),
-            _ if st.osbx_base => kits::agent_context_file(&rec.agent).to_string(),
-            _ => format!("{}/AGENTS.md", st.home),
-        };
-        let body = format!("\n## Kit: {kit}\n\n{}\n", content.trim_end());
-        exec_stdin(ctx, &rec.id, &s(&["sh", "-c", "mkdir -p \"$(dirname \"$1\")\" && cat >> \"$1\"", "sh", &path]), &[], body.as_bytes())
-            .with_context(|| format!("kit {kit}: agent context"))?;
-    }
+    agent_context(ctx, rec, st)?;
     // Git identity from the host.
     if p.git_identity {
         let get = |k: &str| {
@@ -601,15 +650,22 @@ pub fn add(ctx: &Ctx, name: &str, reference: &str, args: Vec<(Option<String>, St
         state::remove(&rec.name);
     }
     let detached = rec.detached;
+    let saved = if ctx.os.dry_run { None } else { Some(std::fs::read(&home)?) };
+    let _ = std::fs::remove_file(&home);
     let mut new = sandbox::create(
         ctx,
-        sandbox::CreateReq { agent, name: rec.name.clone(), workspaces, opts: &opts, detached, kits, kit_args: opts.kit_arg.iter().filter_map(|a| kits::parse_kit_args(std::slice::from_ref(a), &[]).ok()).flatten().collect(), mounts: vec![] },
+        sandbox::CreateReq {
+            agent,
+            name: rec.name.clone(),
+            workspaces,
+            opts: &opts,
+            detached,
+            kits,
+            kit_args: opts.kit_arg.iter().filter_map(|a| kits::parse_kit_args(std::slice::from_ref(a), &[]).ok()).flatten().collect(),
+            mounts: vec![],
+            restore_home: saved,
+        },
     )?;
-    if !ctx.os.dry_run {
-        let data = std::fs::read(&home)?;
-        let _ = std::fs::remove_file(&home);
-        exec_stdin(ctx, &new.id, &s(&["tar", "-C", "/sandbox", "-xf", "-"]), &[], &data)?;
-    }
     new.clone = rec.clone.clone();
     if !ctx.os.dry_run {
         state::save(&new)?;

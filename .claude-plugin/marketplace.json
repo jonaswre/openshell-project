@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "osbx",
+  "owner": { "name": "Jonas Wrede" },
+  "metadata": {
+    "description": "Skills for osbx, the OpenShell-based sbx replacement with GPU support.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "osbx-skills",
+      "source": "./",
+      "description": "Skills for driving osbx: sandbox lifecycle, network policy and credentials, GPUs, and kits.",
+      "version": "0.1.0",
+      "repository": "https://github.com/jonaswre/openshell-project",
+      "license": "Apache-2.0",
+      "category": "development"
+    }
+  ]
+}

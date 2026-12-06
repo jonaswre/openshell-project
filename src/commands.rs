@@ -1675,7 +1675,7 @@ fn env_apply(
     }
     let workspaces: Vec<crate::spec::WsSpec> =
         env.workspace_specs().iter().map(|w| crate::spec::ws_spec(w)).collect::<Result<_>>()?;
-    let rec = sandbox::create(ctx, sandbox::CreateReq { agent, name: name.to_string(), workspaces, opts: &opts, detached, kits, kit_args, mounts })?;
+    let rec = sandbox::create(ctx, sandbox::CreateReq { agent, name: name.to_string(), workspaces, opts: &opts, detached, kits, kit_args, mounts, restore_home: None })?;
     let post = (|| -> Result<()> {
         for (host, r) in &f.registries {
             let pw = r.secret.resolve().with_context(|| format!("registries.{host}"))?;

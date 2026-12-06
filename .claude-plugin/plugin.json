@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "osbx-skills",
+  "version": "0.1.0",
+  "description": "Skills for driving osbx: GPU-enabled, policy-controlled OpenShell sandboxes with the sbx CLI.",
+  "author": { "name": "Jonas Wrede" },
+  "repository": "https://github.com/jonaswre/openshell-project",
+  "license": "Apache-2.0",
+  "keywords": ["osbx", "sbx", "openshell", "sandbox", "gpu"],
+  "skills": "./skills/"
+}

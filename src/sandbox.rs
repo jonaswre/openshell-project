@@ -282,6 +282,9 @@ pub struct CreateReq<'a> {
     pub kits: Vec<crate::kits::Kit>,
     pub kit_args: Vec<(Option<String>, String, String)>,
     pub mounts: Vec<(PathBuf, String)>,
+    /// Tar of a previous `/sandbox` to restore before the kits are applied
+    /// (`kit add` recreating a sandbox).
+    pub restore_home: Option<Vec<u8>>,
 }
 
 pub fn ensure_image(image: &str, pull: Option<PullPolicy>, dry_run: bool) -> Result<()> {
@@ -373,6 +376,10 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
     let driver = o.driver.clone().unwrap_or_else(|| settings::get_str("sandbox.driver"));
     // Image ENV first (OpenShell ignores it), then kit env, then -e/--env-file.
     let mut env = if ctx.os.dry_run { vec![] } else { crate::templates::image_env(&image) };
+    // As in sbx: the agent learns its sandbox's name (the agent context tells
+    // it to name the sandbox in every osbx command it suggests).
+    env.retain(|(k, _)| k != "SANDBOX_NAME");
+    env.push(("SANDBOX_NAME".into(), req.name.clone()));
     for (k, v) in kp.env.clone() {
         env.retain(|(x, _)| *x != k);
         env.push((k, v));
@@ -443,7 +450,7 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         workspace: None,
         template: o.template.clone(),
         launch: kit.launch.clone(),
-        kits: kit.kits.iter().map(|k| k.reference.clone()).collect(),
+        kits: kit.kits.iter().map(|k| crate::kits::stable_reference(&k.reference)).collect(),
         kit_args: req.kit_args.clone(),
         startup: kp.startup.clone(),
         fs_ro: kit.fs_ro.clone(),
@@ -556,6 +563,9 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         }
         for p in &port_specs {
             ports::publish(&ctx.os, &mut rec, p)?;
+        }
+        if let Some(data) = &req.restore_home {
+            crate::kitrun::exec_stdin(ctx, &id, &s(&["tar", "-C", "/sandbox", "-xf", "-"]), &[], data)?;
         }
         crate::kitrun::post_create(ctx, &mut rec, &kit)?;
         Ok(())
@@ -698,7 +708,7 @@ pub fn create_cmd(ctx: &Ctx, positional: &[String], opts: &SandboxOpts) -> Resul
     };
     let rec = create(
         ctx,
-        CreateReq { agent: sel.agent, name, workspaces: wss, opts, detached: true, kits: sel.kits, kit_args: sel.kit_args, mounts: sel.mounts },
+        CreateReq { agent: sel.agent, name, workspaces: wss, opts, detached: true, kits: sel.kits, kit_args: sel.kit_args, mounts: sel.mounts, restore_home: None },
     )?;
     println!("{}", rec.name);
     Ok(0)
@@ -750,6 +760,7 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
                         kits: sel.kits,
                         kit_args: sel.kit_args,
                         mounts: sel.mounts,
+                        restore_home: None,
                     },
                 )?,
             }
