@@ -286,15 +286,66 @@ pub enum Cmd {
     },
     /// [osbx] Print an embedded asset (Dockerfile, policy, gateway config)
     Assets { name: Option<String> },
+    /// [osbx] Agent shims: run `claude`/`codex` from other tools (T3 Code, editors) in a sandbox
+    Shim {
+        #[command(subcommand)]
+        cmd: ShimCmd,
+    },
     /// Host bridge for a sandbox's kit host capabilities
     #[command(hide = true)]
     Bridge { sandbox: String },
+    /// T3 Code MCP filtering proxy (started by the agent shims)
+    #[command(hide = true)]
+    ShimFilter,
     /// TCP relay used inside sandboxes for kit host ports
     #[command(hide = true)]
     Relay { listen: String, target: String },
     /// Git transport for `--clone` sandbox remotes (used by git, not people)
     #[command(hide = true)]
     GitTransport { sandbox: String, service: String, path: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ShimCmd {
+    /// Create `claude` and `codex` symlinks to osbx; point a tool's agent binary path at one
+    Install {
+        /// Directory for the symlinks (default: ~/.local/share/osbx/shims)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Extra `osbx create` arguments for sandboxes the shims create (e.g. "--gpus all --kit ./mykit")
+        #[arg(long, allow_hyphen_values = true, value_delimiter = ' ')]
+        create_args: Vec<String>,
+        /// Host loopback port the agent may reach, unfiltered, at the same port on its 127.0.0.1
+        /// (repeatable)
+        #[arg(long)]
+        host_port: Vec<u16>,
+        /// Give sandboxed agents T3 Code's tools through a filter: read-only tools and tools for
+        /// their own thread; starting agents only on --t3-instance providers
+        #[arg(long)]
+        t3: bool,
+        /// T3 Code's server port (default: $T3CODE_PORT or 3773)
+        #[arg(long, requires = "t3")]
+        t3_port: Option<u16>,
+        /// T3 provider instance that runs sandboxed (uses a shim); agents may start agents on it
+        /// (repeatable)
+        #[arg(long, requires = "t3")]
+        t3_instance: Vec<String>,
+        /// Also allow this T3 tool (repeatable; `preview_*` allows a prefix)
+        #[arg(long, requires = "t3")]
+        t3_allow_tool: Vec<String>,
+        /// Agents to install shims for (default: all)
+        agents: Vec<String>,
+    },
+    /// Show the shim paths
+    Ls {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Remove the shims
+    Rm {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 /// Arguments of commands osbx does not implement.

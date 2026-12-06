@@ -24,6 +24,8 @@ mod sandbox;
 mod secrets;
 mod settings;
 mod setup;
+mod shim;
+mod t3filter;
 mod skills;
 mod spec;
 mod state;
@@ -40,6 +42,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if let Some(agent) = shim::invoked_as() {
+        return shim::main(agent);
+    }
     let cli = Cli::parse();
     match real_main(cli) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -52,6 +57,7 @@ fn main() -> ExitCode {
 }
 
 fn real_main(cli: Cli) -> Result<i32> {
+    let cli_gateway = cli.gateway.clone();
     let mut global = vec![];
     if let Some(g) = &cli.gateway {
         global.extend(["-g".to_string(), g.clone()]);
@@ -318,6 +324,23 @@ fn real_main(cli: Cli) -> Result<i32> {
                 Ok(0)
             }
         },
+        Cmd::Shim { cmd } => match cmd {
+            ShimCmd::Install { dir, agents, create_args, host_port, t3, t3_port, t3_instance, t3_allow_tool } => shim::install(shim::InstallOpts {
+                dir,
+                agents,
+                openshell: ctx.os.bin.clone(),
+                gateway: cli_gateway.clone(),
+                create_args,
+                host_ports: host_port,
+                t3,
+                t3_port,
+                t3_instances: t3_instance,
+                t3_allow_tools: t3_allow_tool,
+            }),
+            ShimCmd::Ls { dir } => shim::ls(dir),
+            ShimCmd::Rm { dir } => shim::rm(dir),
+        },
+        Cmd::ShimFilter => shim::filter_main(),
         Cmd::Relay { listen, target } => kitrun::relay(&listen, &target),
         Cmd::Bridge { sandbox } => bridge::run(&sandbox),
         Cmd::GitTransport { sandbox, service, path } => sandbox::git_transport(&ctx, &sandbox, &service, &path),

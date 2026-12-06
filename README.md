@@ -36,6 +36,7 @@ policy and the gateway configuration are compiled in.
 - [Kits](#kits)
 - [sbx compatibility](#sbx-compatibility)
 - [Configuration](#configuration)
+- [Use from T3 Code and other tools](#use-from-t3-code-and-other-tools)
 - [Agent skills](#agent-skills)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
@@ -63,6 +64,9 @@ policy and the gateway configuration are compiled in.
 - **Environments:** `sbxenv.yaml` files for reproducible, multi-part setups.
 - **Agent instructions:** like sbx, every sandbox's `CLAUDE.md` / `AGENTS.md`
   tells the agent how the sandbox works and which kits it has.
+- **Agent shims for other tools:** point T3 Code (or any tool that starts
+  `claude` or `codex` itself) at an osbx shim and each project's agent runs
+  in its own sandbox. See [Use from T3 Code and other tools](#use-from-t3-code-and-other-tools).
 
 ## How it works
 
@@ -366,8 +370,8 @@ flags and output options.
 | `--cloud`, `attach`, `move`, `schedule`, `ttl`, `volume` | error | need Docker's hosted Cloud Sandboxes service |
 
 **osbx-only commands:** `--gpus`, `osbx gpu [test]`, `osbx image build`,
-`osbx start`, `osbx shell`, `osbx logs`, `osbx sync pull|push` and
-`osbx policy show`. The global `-D` flag prints every `openshell` command
+`osbx start`, `osbx shell`, `osbx logs`, `osbx sync pull|push`,
+`osbx shim` and `osbx policy show`. The global `-D` flag prints every `openshell` command
 osbx runs.
 
 ### Differences from sbx
@@ -440,6 +444,120 @@ Other environment variables:
 - `$XDG_DATA_HOME/osbx`: skills.
 
 `osbx reset` removes all of it, together with the gateway's data.
+
+## Use from T3 Code and other tools
+
+Tools such as [T3 Code](https://github.com/pingdotgg/t3code), editors and the
+Claude Agent SDK start the `claude` or `codex` CLI themselves and talk to it
+over stdin and stdout. osbx can stand in for those CLIs: started under the
+name `claude` or `codex` (through a symlink, a *shim*), osbx runs that agent
+in the sandbox for the current directory instead.
+
+```sh
+osbx shim install       # ~/.local/share/osbx/shims/{claude,codex}
+
+# T3 Code: also give sandboxed agents T3's tools, filtered (see below), and
+# let them start other agents on the sandboxed provider instance only.
+osbx shim install --t3 --t3-instance claudeOsbx
+```
+
+Then set the agent's binary path to the shim. In T3 Code: **Settings →
+Providers**, add a Claude Code instance (or edit one) and set its binary path
+to `~/.local/share/osbx/shims/claude` (as an absolute path). Pass that
+instance's ID (e.g. `claudeOsbx`) as `--t3-instance`. Threads that use
+that instance run sandboxed; T3 shows their edits, diffs and checkpoints as
+usual, because the workspace is mounted live at its host path.
+
+What a shim does on every start:
+
+1. Finds the sandbox for the working directory (a sandbox for the same agent
+   whose workspace is that directory, including ones you created yourself),
+   or creates one: the directory mounted live, the main repository's git
+   directory when the directory is a git worktree, and every `--add-dir`
+   directory (read-only; T3 Code's attachments folder) at the same paths.
+   Runs that persist nothing (`--no-session-persistence`, as T3 Code uses to
+   check the login) and runs outside a project share one sandbox without a
+   workspace, `claude-shim` / `codex-shim`.
+2. Starts the sandbox if it is stopped.
+3. Stores the agent's API credentials as secrets of that sandbox, so the
+   agent only sees placeholders: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+   `CLAUDE_CODE_OAUTH_TOKEN` (for Claude) or `OPENAI_API_KEY` /
+   `CODEX_API_KEY` (for Codex), from the caller's environment, Claude's
+   `~/.claude/settings.json` `env` block or Codex's `~/.codex/auth.json`. With
+   `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` set, the credential goes to that
+   host only (on port 443), and the sandbox may reach it.
+4. Passes on the agent's own environment variables (`CLAUDE_CODE_*`,
+   `ANTHROPIC_*`, `CODEX_*`, `OPENAI_*`, ...), without secrets and without
+   host-only ones such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+5. Replaces itself with `openshell sandbox exec`, so input, output, signals
+   and the exit code pass straight through.
+
+`claude --version` and `--help` are answered from the image without creating
+a sandbox.
+
+### T3 Code's tools
+
+T3 Code gives each agent its own MCP tools (`mcp__t3-code__*`) over HTTP on
+T3's port. Many of them act outside any sandbox: starting threads on any
+provider (including unsandboxed ones) or on other machines, messaging other
+threads, driving the host browser and devices, scheduling work. With `--t3`,
+sandboxes reach T3 only through a filtering proxy on the host (`osbx
+shim-filter`, started on demand), relayed to the sandbox's
+`127.0.0.1:<T3 port>`, so T3's configuration works unchanged:
+
+- **Allowed:** T3's own read-only tool set (thread, project, worktree and
+  environment listings, `t3_thread_wait`, `html_render`, ...), and tools that
+  only touch the calling thread (`t3_thread_read`, `task_status`,
+  `task_cancel`, pull-request links and watches).
+- **Allowed on sandboxed instances only:** `delegate_task`,
+  `t3_thread_launch` and `create_threads` pass when they start the agent on a
+  `--t3-instance` provider instance, or name none and so inherit the caller's.
+  A target that names another instance, or a model or provider without an
+  instance, is refused with a message that tells the agent what to pass. Other
+  machines (`environmentId`) are refused. Without `--t3-instance` these tools
+  are hidden.
+- **Everything else** is removed from the tool list and refused if called
+  anyway. Allow more with `--t3-allow-tool NAME` (repeatable; `preview_*`
+  allows a prefix), knowing the tool then acts outside the sandbox.
+
+Subagents that Claude Code starts with its own `Agent` tool run inside the
+same sandbox: they are part of the agent's process tree. Children started
+through T3 (`delegate_task`, ...) are new agent processes that T3 starts
+through the shim again, so they run sandboxed too: in the project's sandbox,
+or in a sandbox of their own for a worktree.
+
+`--host-port PORT` instead relays any host loopback port to the same port on
+the sandbox's `127.0.0.1`, unfiltered.
+
+`osbx shim install` records the `openshell` binary, the gateway and its
+options in `~/.local/state/osbx/shim/config.json`, because tools started by
+a service often have a smaller `PATH`:
+
+| Option | Environment override | Meaning |
+| --- | --- | --- |
+| `--openshell PATH` | `OSBX_OPENSHELL` | `openshell` binary |
+| `--gateway NAME` | `OSBX_GATEWAY` | OpenShell gateway |
+| `--create-args "..."` | `OSBX_SHIM_CREATE_ARGS` | extra `osbx create` arguments, e.g. `--gpus none` or `--kit ./mykit` |
+| `--host-port PORT` | | host loopback ports to relay, unfiltered |
+| `--t3`, `--t3-port`, `--t3-instance`, `--t3-allow-tool` | | T3 Code's tools through the filter (port: `$T3CODE_PORT` or 3773) |
+| | `OSBX_SHIM_SANDBOX` | use this sandbox instead of the one for the directory |
+| | `OSBX_SHIM_ENV` | more variable names to pass on (comma-separated) |
+
+T3 Code can set environment variables per provider instance, so one instance
+can, for example, use a GPU sandbox and another not.
+
+Things to know:
+
+- Sessions are stored in the sandbox (`/sandbox/.claude`), so resuming a
+  thread works as long as it keeps its sandbox; removing the sandbox removes
+  its sessions.
+- Each git worktree gets its own sandbox (T3 Code's worktree threads, for
+  example).
+- A subscription login (`claude auth login`) on the host is not passed on;
+  use an API key or token, or sign in inside the sandbox once
+  (`osbx exec -it claude-<project> claude auth login`).
+- The shim log is `~/.local/state/osbx/shim/shim.log` (it also notes every
+  T3 tool call the filter refuses); `osbx shim ls` shows the settings.
 
 ## Agent skills
 
