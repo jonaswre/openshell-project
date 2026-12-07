@@ -195,6 +195,7 @@ pub fn human(kb: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::process::Command;
 
     #[test]
@@ -232,10 +233,13 @@ mod tests {
         assert_eq!(human(300 * 1024 * 1024), "300 GiB");
     }
 
+    #[cfg(unix)]
     fn sh(script: &str, arg: &std::path::Path) -> std::process::Output {
         Command::new("sh").args(["-c", script, "sh"]).arg(arg).output().unwrap()
     }
 
+    // The scripts run in Linux sandboxes; check them where there is a POSIX sh.
+    #[cfg(unix)]
     #[test]
     fn scripts_list_and_delete_on_this_host() {
         let dir = std::env::temp_dir().join(format!("osbx-gui-files-{}", std::process::id()));

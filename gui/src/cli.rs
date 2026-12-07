@@ -334,7 +334,8 @@ impl Cli {
         if let Some(p) = std::env::var_os("OSBX_GUI_CLI").filter(|p| !p.is_empty()) {
             return Cli { program: p.into() };
         }
-        let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("osbx")));
+        let exe = format!("osbx{}", std::env::consts::EXE_SUFFIX);
+        let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&exe)));
         let program = sibling.filter(|p| p.is_file()).unwrap_or_else(|| "osbx".into());
         Cli { program }
     }
@@ -634,6 +635,7 @@ mod tests {
         assert_eq!(c.command_line(&["shell", "my box"]), "/usr/bin/osbx shell 'my box'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn runs_the_cli() {
         let dir = std::env::temp_dir().join(format!("osbx-gui-test-{}", std::process::id()));

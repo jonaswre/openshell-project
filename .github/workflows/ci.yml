@@ -1,0 +1,127 @@
+# Lint, test and build osbx (Linux only) and osbx-gui (Linux, macOS, Windows).
+# Every run uploads the binaries as artifacts; a `v*` tag also publishes them
+# as a GitHub release.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  osbx:
+    name: osbx (Linux ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: osbx
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Static build (musl, in rust:alpine)
+        run: scripts/build-static.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osbx-${{ matrix.arch }}-linux-musl
+          path: dist/osbx-${{ matrix.arch }}-linux-musl
+          if-no-files-found: error
+
+  gui:
+    name: osbx-gui (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, runner: ubuntu-latest, target: x86_64-linux }
+          - { name: macOS arm64, runner: macos-latest, target: aarch64-macos }
+          - { name: Windows x86_64, runner: windows-latest, target: x86_64-windows }
+    defaults:
+      run:
+        shell: bash
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gpui's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gui
+          key: gui
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          name=osbx-gui-${{ matrix.target }}
+          mkdir -p ../dist/$name
+          cp README.md ../dist/$name/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/osbx-gui.exe ../dist/$name/
+            (cd ../dist && 7z a -tzip $name.zip $name >/dev/null)
+          else
+            cp target/release/osbx-gui ../dist/$name/
+            tar -C ../dist -czf ../dist/$name.tar.gz $name
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osbx-gui-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [osbx, gui]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
