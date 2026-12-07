@@ -23,6 +23,18 @@ A desktop window for managing sandboxes, built with [gpui](https://gpui.rs)
 - Open the agent (`osbx run NAME`) or a shell (`osbx shell NAME`) in a terminal.
 - Create a sandbox: choose the agent, workspace, name, GPUs, memory and ports.
 
+## Install
+
+The installer downloads the prebuilt app from the latest GitHub release,
+next to `osbx` in `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jonaswre/openshell-project/main/scripts/install.sh | OSBX_GUI=1 sh
+```
+
+`OSBX_GUI=only` installs just the app. The binaries are built for x86_64 and
+aarch64 Linux with glibc 2.35 or newer.
+
 ## Build and run
 
 gpui needs Vulkan, Wayland or X11, fontconfig and xkbcommon. `shell.nix`

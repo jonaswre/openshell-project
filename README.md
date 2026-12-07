@@ -112,10 +112,23 @@ minutes. You can change its behavior with environment variables:
 | `OSBX_INSTALL_DIR` | `~/.local/bin` | where to install the binary |
 | `OSBX_REF` | `main` | branch, tag or commit to build |
 | `OSBX_BUILD` | `cargo` if installed, else `docker` | how to build |
+| `OSBX_GUI` | unset | `1` also installs the [desktop app](gui/README.md), `only` installs just the app |
+| `OSBX_GUI_VERSION` | `OSBX_REF` if it is a `v*` tag, else the latest release | which release to download the app from |
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jonaswre/openshell-project/main/scripts/install.sh \
   | OSBX_INSTALL_DIR="$HOME/bin" sh
+```
+
+The desktop app, `osbx-gui`, is not built: the script downloads it from the
+latest GitHub release (x86_64 or aarch64) and checks it against the release's
+`SHA256SUMS`. It needs glibc 2.35 or newer and a desktop's usual libraries
+(Vulkan, Wayland or X11, xkbcommon, fontconfig); the script lists any that are
+missing.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jonaswre/openshell-project/main/scripts/install.sh \
+  | OSBX_GUI=1 sh
 ```
 
 Then install the runtime dependencies if you don't have them yet,
