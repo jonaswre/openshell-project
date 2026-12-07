@@ -1,5 +1,3 @@
-// No console window next to the GUI on Windows.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 //! osbx-gui: a desktop window for managing osbx (or Docker sbx) sandboxes.
 //!

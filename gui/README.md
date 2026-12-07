@@ -73,7 +73,7 @@ can't hold HTTP query conditions.
 | `TERMINAL` | Terminal emulator for "Open agent" and "Shell". Default: the first of `x-terminal-emulator`, `kgx`, `gnome-terminal`, `konsole`, `foot`, `alacritty`, `kitty`, `wezterm`, `xterm` on `$PATH`. Without one, the command is copied to the clipboard |
 
 Keys: `Ctrl+R` or `F5` refreshes, `Ctrl+N` opens the create form,
-`Ctrl+Q` quits (`Cmd` on macOS). `Enter` in a field submits its form.
+`Ctrl+Q` quits. `Enter` in a field submits its form.
 
 ## Layout
 

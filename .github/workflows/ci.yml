@@ -1,4 +1,4 @@
-# Lint, test and build osbx (Linux only) and osbx-gui (Linux, macOS, Windows).
+# Lint, test and build osbx and osbx-gui for Linux.
 # Every run uploads the binaries as artifacts; a `v*` tag also publishes them
 # as a GitHub release.
 name: CI
@@ -51,23 +51,14 @@ jobs:
           if-no-files-found: error
 
   gui:
-    name: osbx-gui (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Linux x86_64, runner: ubuntu-latest, target: x86_64-linux }
-          - { name: macOS arm64, runner: macos-latest, target: aarch64-macos }
-          - { name: Windows x86_64, runner: windows-latest, target: x86_64-windows }
+    name: osbx-gui (Linux x86_64)
+    runs-on: ubuntu-latest
     defaults:
       run:
-        shell: bash
         working-directory: gui
     steps:
       - uses: actions/checkout@v7
       - name: Install gpui's system libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -89,22 +80,14 @@ jobs:
         run: cargo build --release --locked
       - name: Package
         run: |
-          name=osbx-gui-${{ matrix.target }}
+          name=osbx-gui-x86_64-linux
           mkdir -p ../dist/$name
-          cp README.md ../dist/$name/
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp target/release/osbx-gui.exe ../dist/$name/
-            (cd ../dist && 7z a -tzip $name.zip $name >/dev/null)
-          else
-            cp target/release/osbx-gui ../dist/$name/
-            tar -C ../dist -czf ../dist/$name.tar.gz $name
-          fi
+          cp README.md target/release/osbx-gui ../dist/$name/
+          tar -C ../dist -czf ../dist/$name.tar.gz $name
       - uses: actions/upload-artifact@v7
         with:
-          name: osbx-gui-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          name: osbx-gui-x86_64-linux
+          path: dist/osbx-gui-x86_64-linux.tar.gz
           if-no-files-found: error
 
   release:

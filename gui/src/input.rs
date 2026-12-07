@@ -639,7 +639,7 @@ impl TextInput {
     }
 }
 
-/// Key bindings of text inputs. `secondary` is Cmd on macOS and Ctrl elsewhere.
+/// Key bindings of text inputs (`secondary` is Ctrl on Linux).
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("TextInput");
     cx.bind_keys([
