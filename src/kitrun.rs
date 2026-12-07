@@ -355,7 +355,7 @@ pub fn prepare(
             let header = c.inject.first().map(|(_, h, _)| h.clone()).filter(|h| !h.eq_ignore_ascii_case("authorization"));
             secrets::register_kit_service(
                 &c.service,
-                secrets::KitService { env: c.env_name.clone().into_iter().collect(), hosts, header },
+                secrets::KitService { env: vec![c.env_name.clone().unwrap_or_else(|| secrets::default_env(&c.service))], hosts, header },
             )?;
         }
         let stored = secrets::stored(&ctx.os).iter().any(|x| x.service == c.service);

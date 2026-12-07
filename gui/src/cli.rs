@@ -38,6 +38,7 @@ pub struct Details {
     pub workspaces: Vec<Workspace>,
     pub network_policy: NetworkPolicy,
     pub secrets: Vec<Secret>,
+    pub secret_requests: Vec<SecretRequest>,
     pub ports: Vec<Port>,
     pub created_at: Option<String>,
 }
@@ -71,6 +72,32 @@ pub struct Rule {
 pub struct Secret {
     pub service: String,
     pub scope: String,
+}
+
+/// A secret the sandbox's kits ask for (osbx only).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SecretRequest {
+    pub service: String,
+    pub kits: Vec<String>,
+    pub required: bool,
+    pub env: Option<String>,
+    pub hosts: Vec<String>,
+    /// The agent signs in inside the sandbox; nothing to provide here.
+    pub oauth: bool,
+    /// Scope of the stored secret ("global" or the sandbox), if any.
+    pub provided: Option<String>,
+    /// `secret set SERVICE` accepts it.
+    pub settable: bool,
+}
+
+/// `secret set` for `service`, the value on stdin. `sandbox`: only for it.
+pub fn secret_set_args(service: &str, sandbox: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = ["secret", "set", service, "--force", "--password-stdin"].map(String::from).to_vec();
+    if let Some(sb) = sandbox {
+        a.extend(["--sandbox".to_string(), sb.to_string()]);
+    }
+    a
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -355,19 +382,38 @@ impl Cli {
 
     /// Run with `args`; stdout on success, the CLI's error message otherwise.
     pub fn run<S: AsRef<str>>(&self, args: &[S]) -> Result<String, String> {
-        let (ok, stdout, err) = self.output(args)?;
+        self.run_input(args, None)
+    }
+
+    /// Like `run`, with `input` on stdin (secrets: never in argv).
+    pub fn run_input<S: AsRef<str>>(&self, args: &[S], input: Option<&str>) -> Result<String, String> {
+        let (ok, stdout, err) = self.output_input(args, input)?;
         if ok { Ok(stdout) } else { Err(err) }
     }
 
     /// (success, stdout, error message) of a run.
     fn output<S: AsRef<str>>(&self, args: &[S]) -> Result<(bool, String, String), String> {
+        self.output_input(args, None)
+    }
+
+    fn output_input<S: AsRef<str>>(&self, args: &[S], input: Option<&str>) -> Result<(bool, String, String), String> {
+        let cannot = |e: std::io::Error| format!("cannot run {}: {e}", self.program.display());
         // Global flags go first, before the subcommand and its positionals.
-        let out = Command::new(&self.program)
+        let mut child = Command::new(&self.program)
             .arg("--no-input")
             .args(args.iter().map(AsRef::as_ref))
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", self.program.display()))?;
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(cannot)?;
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+            use std::io::Write;
+            // Dropping stdin closes it, so the CLI sees the end of the value.
+            // A CLI that exits without reading it fails on its own.
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let out = child.wait_with_output().map_err(cannot)?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         if out.status.success() {
             return Ok((true, stdout, String::new()));
@@ -635,17 +681,36 @@ mod tests {
         assert_eq!(c.command_line(&["shell", "my box"]), "/usr/bin/osbx shell 'my box'");
     }
 
+    #[test]
+    fn secret_requests_and_set_args() {
+        let d: Details = serde_json::from_str(
+            r#"{"name":"a","secret_requests":[{"service":"acme","kits":["k"],"required":true,"env":"ACME_TOKEN",
+                "hosts":["api.acme.dev"],"oauth":false,"provided":null,"settable":true}]}"#,
+        )
+        .unwrap();
+        let r = &d.secret_requests[0];
+        assert!(r.required && r.settable && r.provided.is_none());
+        assert_eq!(r.env.as_deref(), Some("ACME_TOKEN"));
+        assert_eq!(secret_set_args("acme", None), ["secret", "set", "acme", "--force", "--password-stdin"]);
+        assert_eq!(secret_set_args("acme", Some("a")).last().unwrap(), "a");
+        // sbx's inspect has no requests.
+        let d: Details = serde_json::from_str(r#"{"name":"a"}"#).unwrap();
+        assert!(d.secret_requests.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn runs_the_cli() {
         let dir = std::env::temp_dir().join(format!("osbx-gui-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("osbx");
-        std::fs::write(&fake, "#!/bin/sh\nif [ \"$2\" = fail ]; then echo progress >&2; echo 'osbx: nope' >&2; exit 1; fi\necho \"$@\"\n").unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nif [ \"$2\" = fail ]; then echo progress >&2; echo 'osbx: nope' >&2; exit 1; fi\nif [ \"$2\" = stdin ]; then cat; exit; fi\necho \"$@\"\n").unwrap();
         std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let c = Cli { program: fake };
         assert_eq!(c.run(&["ls", "--json"]).unwrap(), "--no-input ls --json\n");
         assert_eq!(c.run(&["fail"]).unwrap_err(), "nope");
+        assert_eq!(c.run_input(&["stdin"], Some("s3cret")).unwrap(), "s3cret");
+        assert_eq!(c.run(&["stdin"]).unwrap(), "", "stdin is closed without input");
         std::fs::remove_dir_all(&dir).ok();
         let missing = Cli { program: "/nonexistent/osbx".into() };
         assert!(missing.run(&["ls"]).unwrap_err().starts_with("cannot run"));

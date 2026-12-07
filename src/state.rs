@@ -49,6 +49,55 @@ impl Launch {
     }
 }
 
+/// A secret a kit asks for (`credentials` / `credential@1`), recorded at
+/// creation so `inspect` and the GUI can show whether it is provided.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SecretRequest {
+    pub service: String,
+    /// Kits that ask for it.
+    pub kits: Vec<String>,
+    /// Some kit needs it (the others take it if it is there).
+    pub required: bool,
+    /// Variable the sandbox sees the placeholder in.
+    #[serde(default)]
+    pub env: Option<String>,
+    /// Hosts the real value is sent to.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// OAuth only: the agent signs in inside the sandbox.
+    #[serde(default)]
+    pub oauth: bool,
+}
+
+/// One request per service, merged across kits.
+pub fn secret_requests(creds: &[crate::kits::Credential]) -> Vec<SecretRequest> {
+    let mut out: Vec<SecretRequest> = vec![];
+    for c in creds.iter().filter(|c| !c.service.is_empty()) {
+        let i = match out.iter().position(|r| r.service == c.service) {
+            Some(i) => i,
+            None => {
+                out.push(SecretRequest { service: c.service.clone(), oauth: true, ..Default::default() });
+                out.len() - 1
+            }
+        };
+        let r = &mut out[i];
+        if !r.kits.contains(&c.kit) {
+            r.kits.push(c.kit.clone());
+        }
+        r.required |= !c.optional;
+        r.oauth &= c.oauth_only;
+        if r.env.is_none() {
+            r.env = c.env_name.clone();
+        }
+        for (host, _, _) in &c.inject {
+            if !host.is_empty() && !r.hosts.contains(host) {
+                r.hosts.push(host.clone());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CloneInfo {
     /// Host repository the clone came from.
@@ -104,6 +153,9 @@ pub struct Record {
     pub kits: Vec<String>,
     #[serde(default)]
     pub kit_args: Vec<(Option<String>, String, String)>,
+    /// Secrets the kits ask for.
+    #[serde(default)]
+    pub secret_requests: Vec<SecretRequest>,
     /// Kit startup hooks, run on every start.
     #[serde(default)]
     pub startup: Vec<crate::kits::Hook>,
@@ -276,4 +328,39 @@ pub fn other_sessions(name: &str) -> usize {
         .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
         .filter(|pid| *pid != std::process::id() && alive(*pid))
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kits::Credential;
+
+    fn cred(kit: &str, service: &str, optional: bool, env: Option<&str>, host: &str, oauth_only: bool) -> Credential {
+        Credential {
+            kit: kit.into(),
+            service: service.into(),
+            env_name: env.map(String::from),
+            inject: if host.is_empty() { vec![] } else { vec![(host.into(), "Authorization".into(), "Bearer %s".into())] },
+            optional,
+            oauth_only,
+        }
+    }
+
+    #[test]
+    fn secret_requests_merge_per_service() {
+        let r = secret_requests(&[
+            cred("a", "acme", true, None, "api.acme.dev", false),
+            cred("b", "acme", false, Some("ACME_TOKEN"), "upload.acme.dev", false),
+            cred("b", "github", true, None, "", true),
+            cred("c", "", false, None, "", false),
+        ]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].service, "acme");
+        assert_eq!(r[0].kits, vec!["a", "b"]);
+        assert!(r[0].required, "one kit requires it");
+        assert_eq!(r[0].env.as_deref(), Some("ACME_TOKEN"));
+        assert_eq!(r[0].hosts, vec!["api.acme.dev", "upload.acme.dev"]);
+        assert!(!r[0].oauth);
+        assert!(r[1].oauth && !r[1].required);
+    }
 }

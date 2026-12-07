@@ -10,6 +10,7 @@ mod files;
 mod input;
 mod network;
 mod project;
+mod secrets;
 mod theme;
 
 use cli::{Cli, CreateRequest, Details, Sandbox};
@@ -137,6 +138,7 @@ struct SandboxManager {
 
     view: View,
     net: network::NetState,
+    secret: secrets::SecretForm,
 
     _poll: Task<()>,
 }
@@ -187,6 +189,7 @@ impl SandboxManager {
             files: FilesTree::new(),
             view: View::Sandboxes,
             net: network::NetState::new(cx),
+            secret: secrets::SecretForm::new(cx),
             files_root: cx.new(|cx| {
                 let mut i = TextInput::new("/path/in/sandbox", cx);
                 i.set_text("/", cx);
@@ -262,6 +265,7 @@ impl SandboxManager {
             self.details_error = None;
             self.logs = None;
             self.confirm_remove = None;
+            self.secret.close(cx);
             self.files.reset("/".into());
             self.files_root.update(cx, |i, cx| i.set_text("/", cx));
         }
@@ -309,6 +313,18 @@ impl SandboxManager {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Result<String, String>, &mut Context<Self>) + 'static,
     ) {
+        self.run_input(label, args, None, cx, done)
+    }
+
+    /// Like `run_with`, with `input` on the command's stdin.
+    fn run_input(
+        &mut self,
+        label: impl Into<String>,
+        args: Vec<String>,
+        input: Option<String>,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<String, String>, &mut Context<Self>) + 'static,
+    ) {
         if self.busy.is_some() {
             return;
         }
@@ -318,7 +334,7 @@ impl SandboxManager {
         cx.notify();
         let cli = self.cli.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { cli.run(&args) }).await;
+            let res = cx.background_executor().spawn(async move { cli.run_input(&args, input.as_deref()) }).await;
             this.update(cx, |this, cx| {
                 this.busy = None;
                 this.notice = Some(match &res {
@@ -823,6 +839,11 @@ impl SandboxManager {
             "General",
             div().flex().flex_col().gap_1().children(general.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| kv(k, v))),
         ));
+
+        // What the kits still need, near the top.
+        if let Some(requests) = self.render_secret_requests(d, cx) {
+            col = col.child(requests);
+        }
 
         if !d.workspaces.is_empty() {
             col = col.child(section(

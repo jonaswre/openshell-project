@@ -452,6 +452,7 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         launch: kit.launch.clone(),
         kits: kit.kits.iter().map(|k| crate::kits::stable_reference(&k.reference)).collect(),
         kit_args: req.kit_args.clone(),
+        secret_requests: state::secret_requests(&kp.credentials),
         startup: kp.startup.clone(),
         fs_ro: kit.fs_ro.clone(),
         fs_rw: kit.fs_rw.clone(),
@@ -1090,10 +1091,31 @@ pub fn inspect_cmd(ctx: &Ctx, name: &str, fmt: &FmtArgs) -> Result<i32> {
         .filter(|r| r.created_via != "default")
         .map(|r| json!({"id": r.id, "decision": r.decision.as_str(), "resource": r.resource, "scope": r.scope()}))
         .collect();
-    let secs: Vec<Value> = secrets::stored(&ctx.os)
-        .into_iter()
-        .filter(|s| s.sandbox.is_none() || s.sandbox.as_deref() == Some(&rec.name))
-        .map(|s| json!({"service": s.service, "scope": s.sandbox.clone().unwrap_or("global".into())}))
+    let stored: Vec<secrets::Stored> =
+        secrets::stored(&ctx.os).into_iter().filter(|s| s.sandbox.is_none() || s.sandbox.as_deref() == Some(&rec.name)).collect();
+    let secs: Vec<Value> =
+        stored.iter().map(|s| json!({"service": s.service, "scope": s.sandbox.clone().unwrap_or("global".into())})).collect();
+    let requests: Vec<Value> = rec
+        .secret_requests
+        .iter()
+        .map(|r| {
+            // The sandbox's own secret wins over the global one.
+            let provided = stored
+                .iter()
+                .filter(|s| s.service == r.service)
+                .min_by_key(|s| s.sandbox.is_none())
+                .map(|s| s.sandbox.clone().unwrap_or("global".into()));
+            json!({
+                "service": r.service,
+                "kits": r.kits,
+                "required": r.required,
+                "env": r.env,
+                "hosts": r.hosts,
+                "oauth": r.oauth,
+                "provided": provided,
+                "settable": !r.oauth && secrets::find(&r.service).is_some(),
+            })
+        })
         .collect();
     let v = json!({
         "name": rec.name,
@@ -1111,6 +1133,7 @@ pub fn inspect_cmd(ctx: &Ctx, name: &str, fmt: &FmtArgs) -> Result<i32> {
         "environment": rec.env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
         "network_policy": { "preset": store.preset.map(|p| p.as_str()), "rules": rules },
         "secrets": secs,
+        "secret_requests": requests,
         "ports": rec.ports.iter().map(|p| json!({"host_ip": p.host_ip, "host_port": p.host_port, "sandbox_port": p.sandbox_port, "protocol": p.proto, "active": ports::is_active(p)})).collect::<Vec<_>>(),
         "sessions": state::other_sessions(&rec.name),
         "skills": rec.skills,
@@ -1136,6 +1159,15 @@ pub fn inspect_cmd(ctx: &Ctx, name: &str, fmt: &FmtArgs) -> Result<i32> {
         ("Clone remote", rec.clone.as_ref().map(|c| c.remote.clone()).unwrap_or_default()),
         ("Network policy", format!("{} + {} custom rule(s)", store.preset.map(|p| p.as_str()).unwrap_or("balanced"), rules.len())),
         ("Secrets", join(&v["secrets"], &|s| format!("{} ({})", s["service"].as_str().unwrap_or(""), s["scope"].as_str().unwrap_or("")))),
+        ("Kit secrets", join(&v["secret_requests"], &|r| {
+            let state = match (r["oauth"] == true, r["provided"].as_str(), r["required"] == true) {
+                (true, _, _) => "sign in inside the sandbox".to_string(),
+                (_, Some(scope), _) => format!("provided, {scope}"),
+                (_, None, true) => "missing, required".into(),
+                (_, None, false) => "not provided, optional".into(),
+            };
+            format!("{} ({state})", r["service"].as_str().unwrap_or(""))
+        })),
         ("Ports", rec.ports.iter().map(|p| format!("{}{}", ports::display(p), if ports::is_active(p) { "" } else { " (inactive)" })).collect::<Vec<_>>().join(", ")),
         ("Sessions", v["sessions"].to_string()),
         ("Created", v["created_at"].as_str().unwrap_or("").into()),

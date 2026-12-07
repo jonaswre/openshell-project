@@ -108,6 +108,12 @@ pub fn register_kit_service(name: &str, svc: KitService) -> Result<()> {
     Ok(())
 }
 
+/// Variable for a kit service that names none: `my-api` -> `MY_API_API_KEY`.
+pub fn default_env(service: &str) -> String {
+    let s: String = service.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("{s}_API_KEY")
+}
+
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
@@ -116,7 +122,10 @@ pub fn find(name: &str) -> Option<&'static Service> {
     if let Some(s) = SERVICES.iter().find(|s| s.name == name) {
         return Some(s);
     }
-    let k = kit_services().remove(name)?;
+    let mut k = kit_services().remove(name)?;
+    if k.env.is_empty() {
+        k.env.push(default_env(name));
+    }
     let env: Vec<&'static str> = k.env.into_iter().map(leak).collect();
     let hosts: Vec<&'static str> = k.hosts.into_iter().map(leak).collect();
     Some(Box::leak(Box::new(Service {

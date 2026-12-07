@@ -8,6 +8,11 @@ A desktop window for managing sandboxes, built with [gpui](https://gpui.rs)
 - See a sandbox's details: image, GPUs, CPUs, memory, workspace mode, workspaces, secrets.
 - Start, stop and remove sandboxes. Removing asks for confirmation.
 - Publish and unpublish ports.
+- Provide the secrets the sandbox's kits ask for (`credentials:` in a kit),
+  if you want to: each shows whether it is stored, missing or optional, which
+  kit wants it and the hosts it goes to. The value is typed into a masked
+  field and sent to `osbx secret set --password-stdin` on stdin, for this
+  sandbox or for all of them. The sandbox only ever sees a placeholder.
 - Manage the network policy in the **Network** view, for every sandbox or one:
   - switch the preset (`allow-all`, `balanced`, `deny-all`; this resets added rules),
   - answer requests waiting for approval (a badge in the header counts them),

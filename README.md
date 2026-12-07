@@ -335,7 +335,9 @@ static files, root install hooks) and applies the kit's capabilities:
 - **network policy** (v1 and v2), with install-phase rules that are open only
   while install hooks run;
 - **credentials**, from stored secrets (`osbx secret set SERVICE` also works
-  for services a kit declares);
+  for services a kit declares). The sandbox remembers what its kits ask for:
+  `osbx inspect` lists each requested secret as provided, missing or optional,
+  and the [desktop app](gui/README.md) lets you provide them;
 - **lifecycle**: install hooks, files, startup hooks on every start, and the
   interactive command;
 - **agent context** (see [Agent instructions](#agent-instructions)), **ports, host ports, host mounts** (`--mount`), **volumes,
