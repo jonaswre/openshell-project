@@ -1,0 +1,29 @@
+[package]
+name = "osbx-gui"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop UI (gpui) for managing osbx / sbx sandboxes"
+license = "Apache-2.0"
+
+# Not part of the osbx package: gpui is large and needs system libraries,
+# while osbx itself builds as a static musl binary.
+[workspace]
+
+[[bin]]
+name = "osbx-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+unicode-segmentation = "1"
+
+[profile.release]
+strip = true
+
+# xattr 0.2.3 (pulled in by gpui's HTTP client) uses libc::ENOATTR, which libc
+# 0.2.190 removed on Linux. The patch uses ENODATA, its Linux value.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

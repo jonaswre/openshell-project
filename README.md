@@ -627,6 +627,7 @@ Project layout:
 | `assets/` | the agent image Dockerfile, base policy and gateway configuration (compiled in) |
 | `tests/cli.rs` | end-to-end CLI tests |
 | `skills/`, `.claude-plugin/` | agent skills and their Claude Code plugin manifests |
+| `gui/` | `osbx-gui`, a desktop window for managing sandboxes (gpui; separate package, see `gui/README.md`) |
 
 ## License
 
