@@ -368,7 +368,7 @@ fn setup(ctx: &Ctx, no_bind_mounts: bool, skip_image: bool, package_gateway: boo
     let driver = settings::get_str("sandbox.driver");
     if !skip_image && !setup::image_exists(setup::engine_for(&driver), &image) {
         build_image(
-            &ImageOpts { tag: None, driver: None, uid: None, gid: None, cuda_image: None, no_cache: false, pull: false },
+            &ImageOpts { tag: None, driver: None, uid: None, gid: None, cuda_image: None, no_cache: false, pull: false, mise_config: vec![] },
             ctx.os.dry_run,
         )?;
     }
@@ -396,6 +396,7 @@ fn build_image(o: &ImageOpts, dry_run: bool) -> Result<()> {
             cuda_image: o.cuda_image.as_deref(),
             no_cache: o.no_cache,
             pull: o.pull,
+            mise_configs: setup::image_mise_configs(&o.mise_config)?,
         },
         dry_run,
     )

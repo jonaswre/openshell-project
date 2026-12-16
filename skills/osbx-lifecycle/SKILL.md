@@ -72,7 +72,8 @@ osbx --no-input exec -w /home/me/src/app -e CI=1 app-box make test
   (unknown or broken sandbox); **127** when the command does not exist.
 - Use `-it` only when a human is at the terminal.
 - `-u` accepts only the sandbox user. There is no root in a sandbox: install
-  packages into user space (`pip install --user`, `uv`, `npm` prefixes) or
+  packages into user space (`mise use`, `pip install --user`, `uv`, `npm`
+  prefixes) or
   bake them into an image or kit.
 
 ## Move files and reach services

@@ -292,6 +292,8 @@ pub const BALANCED: &[&str] = &[
     "deb.nodesource.com", "dl-cdn.alpinelinux.org", "developer.download.nvidia.com",
     "registry-1.docker.io", "auth.docker.io", "production.cloudflare.docker.com",
     "huggingface.co", "*.huggingface.co", "*.hf.co",
+    // mise version lookups (the tools themselves come from the hosts above)
+    "mise.jdx.dev", "mise-versions.jdx.dev",
 ];
 
 // --------------------------------------------------------------- resources

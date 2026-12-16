@@ -24,6 +24,61 @@ pub struct ImageBuild<'a> {
     pub cuda_image: Option<&'a str>,
     pub no_cache: bool,
     pub pull: bool,
+    /// mise config files layered into /etc/mise/conf.d (see `image_mise_configs`).
+    pub mise_configs: Vec<PathBuf>,
+}
+
+/// Where `osbx image build` picks up mise config files without `--mise-config`.
+pub fn image_mise_dir() -> PathBuf {
+    state::config_dir().join("image/mise")
+}
+
+/// The image's extra mise configs: `*.toml` in `image_mise_dir()` (sorted),
+/// then the `--mise-config` files in the order given.
+pub fn image_mise_configs(extra: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = match std::fs::read_dir(image_mise_dir()) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "toml")).collect(),
+        Err(_) => vec![],
+    };
+    v.sort();
+    for p in extra {
+        if !p.is_file() {
+            bail!("--mise-config {}: no such file", p.display());
+        }
+        v.push(p.clone());
+    }
+    Ok(v)
+}
+
+const MISE_MARKER: &str = "# osbx:mise-conf.d\n";
+const HEREDOC_END: &str = "OSBX_MISE_CONFIG_EOF";
+
+/// The embedded Dockerfile with each mise config copied to
+/// /etc/mise/conf.d/NN-<name>.toml before the image is provisioned. The
+/// heredocs are quoted, so Docker copies the files verbatim. A file that is
+/// not valid TOML is an error here: mise would only warn and skip it.
+pub fn render_dockerfile(configs: &[(String, String)]) -> Result<String> {
+    let mut copies = String::new();
+    for (i, (name, body)) in configs.iter().enumerate() {
+        toml::from_str::<toml::Table>(body).map_err(|e| anyhow::anyhow!("mise config {name} is not valid TOML: {e}"))?;
+        if body.lines().any(|l| l.trim() == HEREDOC_END) {
+            bail!("mise config {name} contains the line {HEREDOC_END}");
+        }
+        let stem: String = Path::new(name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect())
+            .unwrap_or_else(|| "config".into());
+        let nl = if body.ends_with('\n') { "" } else { "\n" };
+        copies.push_str(&format!(
+            "# {name}\nCOPY <<'{HEREDOC_END}' /etc/mise/conf.d/{:02}-{stem}.toml\n{body}{nl}{HEREDOC_END}\n\n",
+            50 + i
+        ));
+    }
+    let df = assets::DOCKERFILE;
+    if !df.contains(MISE_MARKER) {
+        bail!("the embedded Dockerfile has no {:?} marker", MISE_MARKER.trim());
+    }
+    Ok(df.replacen(MISE_MARKER, &copies, 1))
 }
 
 pub fn image_build_args(b: &ImageBuild) -> Vec<String> {
@@ -49,7 +104,16 @@ pub fn image_build_args(b: &ImageBuild) -> Vec<String> {
 /// Build the embedded Dockerfile, fed on stdin (no build context needed).
 pub fn image_build(b: &ImageBuild, dry_run: bool) -> Result<()> {
     let args = image_build_args(b);
+    let mut configs = vec![];
+    for p in &b.mise_configs {
+        let body = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        configs.push((p.display().to_string(), body));
+    }
+    let dockerfile = render_dockerfile(&configs)?;
     eprintln!("+ {} < <embedded Dockerfile>", render(b.engine, &args));
+    for p in &b.mise_configs {
+        eprintln!("  with mise config {}", p.display());
+    }
     if dry_run {
         return Ok(());
     }
@@ -58,7 +122,7 @@ pub fn image_build(b: &ImageBuild, dry_run: bool) -> Result<()> {
         .stdin(Stdio::piped())
         .spawn()
         .with_context(|| format!("running {}", b.engine))?;
-    child.stdin.take().unwrap().write_all(assets::DOCKERFILE.as_bytes())?;
+    child.stdin.take().unwrap().write_all(dockerfile.as_bytes())?;
     let status = child.wait()?;
     if !status.success() {
         bail!("{} build failed ({status})", b.engine);
@@ -235,11 +299,35 @@ mod tests {
             cuda_image: Some("nvidia/cuda:12.6.3-runtime-ubuntu24.04"),
             no_cache: true,
             pull: false,
+            mise_configs: vec![],
         });
         assert_eq!(
             a.join(" "),
             "build -t t:1 --build-arg UID=1000 --build-arg GID=100 \
              --build-arg CUDA_IMAGE=nvidia/cuda:12.6.3-runtime-ubuntu24.04 --no-cache -"
         );
+    }
+
+    #[test]
+    fn mise_configs_are_copied_before_provisioning() {
+        let plain = render_dockerfile(&[]).unwrap();
+        assert!(!plain.contains("osbx:mise-conf.d") && !plain.contains("COPY <<'OSBX_MISE_CONFIG_EOF'"));
+        let df = render_dockerfile(&[
+            ("/h/ml.toml".into(), "[tools]\npython = \"3.12\"\n".into()),
+            ("/h/my pkgs.toml".into(), "[bootstrap.packages]\n\"apt:tree\" = \"latest\"".into()),
+        ])
+        .unwrap();
+        let a = df
+            .find("COPY <<'OSBX_MISE_CONFIG_EOF' /etc/mise/conf.d/50-ml.toml\n[tools]\npython = \"3.12\"\nOSBX_MISE_CONFIG_EOF\n")
+            .unwrap();
+        let b = df
+            .find("/etc/mise/conf.d/51-my-pkgs.toml\n[bootstrap.packages]\n\"apt:tree\" = \"latest\"\nOSBX_MISE_CONFIG_EOF\n")
+            .unwrap();
+        let provision = df.find("mise bootstrap --yes --skip tools").unwrap();
+        assert!(df.find("COPY <<EOF /etc/mise/config.toml").unwrap() < a && a < b && b < provision);
+        let bad = render_dockerfile(&[("bad.toml".into(), "[tools\n".into())]).unwrap_err();
+        assert!(bad.to_string().contains("bad.toml is not valid TOML"));
+        let clash = "a = '''\nOSBX_MISE_CONFIG_EOF\n'''\n";
+        assert!(render_dockerfile(&[("x.toml".into(), clash.into())]).is_err());
     }
 }

@@ -26,6 +26,7 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"]
 sha1 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
 libc = "0.2"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [profile.release]
 lto = true

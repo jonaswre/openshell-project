@@ -568,12 +568,81 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         if let Some(data) = &req.restore_home {
             crate::kitrun::exec_stdin(ctx, &id, &s(&["tar", "-C", "/sandbox", "-xf", "-"]), &[], data)?;
         }
+        if let Some(host) = wss.first().map(|w| &w.host).filter(|h| crate::context::has_mise(&rec) && has_mise_config(h)) {
+            mise_bootstrap(ctx, &rec, host, o.no_progress);
+            mise_mcp(ctx, &rec);
+        }
         crate::kitrun::post_create(ctx, &mut rec, &kit)?;
         Ok(())
     })();
     save(ctx, &rec)?;
     post?;
     Ok(rec)
+}
+
+/// Project tool files mise reads from a directory (https://mise.jdx.dev/configuration.html).
+const MISE_CONFIGS: &[&str] = &[
+    "mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml", "mise/config.toml", ".mise/config.toml",
+    ".config/mise.toml", ".config/mise/config.toml", ".tool-versions",
+];
+
+fn has_mise_config(dir: &Path) -> bool {
+    dir.is_dir() && MISE_CONFIGS.iter().any(|f| dir.join(f).is_file())
+}
+
+/// Provision the workspace's mise config in the sandbox home: its pinned tools
+/// (mise.toml, .tool-versions), with `--locked` when it has a lockfile, then
+/// its `bootstrap` task. The other `mise bootstrap` parts (packages, accounts,
+/// services, ...) need root. A failure (a tool host outside the policy, say)
+/// is only a warning, since the agent can retry.
+fn mise_bootstrap(ctx: &Ctx, rec: &Record, host: &Path, quiet: bool) {
+    if !quiet {
+        eprintln!("osbx: provisioning {} with mise (tools and the bootstrap task)", host.display());
+    }
+    let args = s(&["sandbox", "exec", "--name", &rec.id, "--no-tty", "--workdir", &rec.workdir, "--", "sh", "-c", MISE_PROVISION]);
+    let r = if quiet { ctx.os.run_quiet(&args) } else { ctx.os.run_ok(&args) };
+    if let Err(e) = r {
+        eprintln!(
+            "osbx: warning: mise provisioning failed ({e:#}); the agent can rerun `mise install` in {} \
+             (blocked downloads: `osbx policy log {}`)",
+            rec.workdir, rec.name
+        );
+    }
+}
+
+/// Runs in the workspace. stdout goes to stderr (`osbx create --json` keeps
+/// its stdout). The locked install hides the image's system config, whose
+/// tools are installed already and are not in the project's lockfile. A
+/// lockfile written on another OS may lack this platform's downloads, so a
+/// locked install that fails is retried without the lock, which must leave
+/// the user's lockfile alone (MISE_LOCKFILE=0).
+const MISE_PROVISION: &str = r#"command -v mise >/dev/null 2>&1 || exit 0
+exec </dev/null 1>&2
+if [ -f mise.lock ] || [ -f .mise.lock ]; then
+  MISE_SYSTEM_CONFIG_DIR=/nonexistent MISE_TRUSTED_CONFIG_PATHS=/ mise install --locked \
+    || { echo "osbx: mise install --locked failed; installing without the lockfile"; MISE_LOCKFILE=0 mise install; } || exit 1
+else
+  mise install || exit 1
+fi
+if mise bootstrap --help >/dev/null 2>&1; then exec mise bootstrap --yes --only task; fi"#;
+
+/// mise's MCP server for the workspace (https://mise.jdx.dev/mcp.html): the
+/// agent can read the project's tools, tasks and environment and run its
+/// tasks. Only for agents osbx configures MCP servers for, and not over a
+/// server named `mise` from `osbx mcp`.
+fn mise_mcp(ctx: &Ctx, rec: &Record) {
+    if rec.static_mcp.iter().any(|m| m == "mise") {
+        return;
+    }
+    let srv = mcp::Server { name: "mise".into(), command: Some("mise".into()), args: s(&["--cd", &rec.workdir, "mcp"]), ..Default::default() };
+    let (Ok(rm), Ok(add)) = (mcp::remove_command(&rec.agent, &srv.name), mcp::add_command(&rec.agent, &srv, None)) else {
+        return;
+    };
+    let exec = s(&["sandbox", "exec", "--name", &rec.id, "--no-tty", "--"]);
+    let _ = ctx.os.capture(&[exec.clone(), rm].concat());
+    if let Err(e) = ctx.os.run_quiet(&[exec, add].concat()) {
+        eprintln!("osbx: warning: could not add mise's MCP server to {}: {e:#}", rec.agent);
+    }
 }
 
 fn setup_clone(ctx: &Ctx, rec: &mut Record, target: &str) -> Result<()> {

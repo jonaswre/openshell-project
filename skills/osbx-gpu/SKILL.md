@@ -49,12 +49,19 @@ workloads do not compete for the same GPU.
 ## The CUDA image
 
 The default image (`osbx/gpu-agent:latest`) is built from
-`nvidia/cuda:*-cudnn-runtime-ubuntu24.04` with Python 3, `uv`, Node and the
+`nvidia/cuda:*-cudnn-runtime-ubuntu24.04` with Python 3, `uv`, Node, `mise` and the
 agents. It has the CUDA runtime and cuDNN, not the full toolkit (`nvcc`).
 
 - **Python frameworks:** install into the workspace, e.g.
   `uv venv && uv pip install torch`. The *balanced* policy allows PyPI and
   the PyTorch download hosts; add others with `osbx policy allow network`.
+- **Other tool versions:** a workspace `mise.toml` / `.tool-versions` is
+  provisioned at create (`mise install`, then its bootstrap task); add more
+  with `mise use python@3.11`.
+- **Packages or tools for every sandbox:** put a mise config with
+  `[bootstrap.packages]` (`"apt:NAME" = "latest"`) and `[tools]` in
+  `~/.config/osbx/image/mise/NAME.toml` (or pass `--mise-config FILE`) and
+  run `osbx image build`.
 - **Other CUDA versions or `nvcc`:** rebuild the image on another base,
   `osbx image build --cuda-image nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04`,
   or pass any CUDA image with `-t IMAGE` at creation.

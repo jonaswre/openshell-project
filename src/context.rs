@@ -141,8 +141,12 @@ pub struct Facts {
     /// (host repository, host remote) of a `--clone` sandbox.
     pub clone: Option<(String, String)>,
     pub gpus: String,
-    /// `$BASH_ENV` of images that wire up a persistent environment file.
+    /// The persistent environment file of images that wire one up:
+    /// `$CLAUDE_ENV_FILE`, or `$BASH_ENV` in images from before osbx's
+    /// system BASH_ENV file (/etc/osbx/bash-env.sh, which loads it).
     pub persistent_env: Option<String>,
+    /// The image manages tools with mise (its shims are on `PATH`).
+    pub mise: bool,
 }
 
 impl Facts {
@@ -153,9 +157,17 @@ impl Facts {
             mode: rec.mode,
             clone: rec.clone.as_ref().map(|c| (c.repo.display().to_string(), c.remote.clone())),
             gpus: rec.gpus.clone(),
-            persistent_env: rec.env.iter().find(|(k, _)| k == "BASH_ENV").map(|(_, v)| v.clone()).filter(|v| !v.is_empty()),
+            persistent_env: ["CLAUDE_ENV_FILE", "BASH_ENV"]
+                .iter()
+                .find_map(|n| rec.env.iter().find(|(k, v)| k == n && !v.is_empty()).map(|(_, v)| v.clone())),
+            mise: has_mise(rec),
         }
     }
+}
+
+/// Does the sandbox's image manage tools with mise (its shims on `PATH`)?
+pub fn has_mise(rec: &Record) -> bool {
+    rec.env.iter().any(|(k, v)| k == "PATH" && v.contains("/mise/shims"))
 }
 
 /// osbx's runtime guidance (the `sbx:guidance` section).
@@ -176,14 +188,32 @@ it does not exist in here. Every `osbx` command you ask the user to run for this
 - There is no Docker engine in the sandbox.
 "
     );
+    if f.mise {
+        g.push_str(
+            "
+## Developer tools (mise)
+
+[mise](https://mise.jdx.dev) manages tool versions here. Prefer it to hand-installed binaries:
+`mise use node@22` (or `python@3.12`, `go@1.24`, `rust`, `jq`, `npm:prettier`, `pipx:black`, ...)
+installs into your home and pins the version in the project's `mise.toml`; `mise use -g` pins it for
+the whole sandbox. The project's mise config (its tools and its `bootstrap` task) was provisioned
+when the sandbox was created; after it changes, run `mise install` (and `mise bootstrap --only task`
+if the task changed; the other bootstrap parts need root). Every directory is trusted. Each bash
+command gets the tools and the `[env]` variables of the mise config for its directory, set when the
+shell starts: in `cd sub && node -v`, `node` is still the one for the starting directory, so run it
+as a separate command or use `mise x -- node -v`. Other programs go through the shims on `PATH`,
+which fall back to the system tools where nothing is pinned.
+",
+        );
+    }
     if let Some(p) = &f.persistent_env {
         g.push_str(&format!(
             "
 ## Environment persistence
 
-Append `export` lines to `{p}` to keep variables across commands: every bash loads it (through
-`BASH_ENV` in non-interactive shells, and in login and interactive shells), and Claude Code sources it
-before each Bash tool call. It runs before **every** command, so put only quiet `export` and `PATH`
+Append `export` lines to `{p}` to keep variables across commands: every bash loads it
+(non-interactive, login and interactive shells), and Claude Code sources it before each Bash tool
+call. It runs before **every** command, so put only quiet `export` and `PATH`
 lines in it: never shell completion scripts or anything that prints.
 "
         ));
@@ -326,12 +356,13 @@ mod tests {
 
     #[test]
     fn guidance_follows_the_sandbox() {
-        let f = Facts { name: "claude-app".into(), workdir: "/w/app".into(), mode: WorkspaceMode::Mount, clone: None, gpus: "all".into(), persistent_env: None };
+        let f = Facts { name: "claude-app".into(), workdir: "/w/app".into(), mode: WorkspaceMode::Mount, clone: None, gpus: "all".into(), persistent_env: None, mise: false };
         let g = guidance(&f);
         assert!(g.contains("--sandbox claude-app") && g.contains("nvidia-smi") && g.contains("mounted live"));
-        assert!(!g.contains("Environment persistence"));
-        let f = Facts { gpus: "none".into(), clone: Some(("/w/app".into(), "sandbox-claude-app".into())), persistent_env: Some("/sandbox/.p.sh".into()), ..f };
+        assert!(!g.contains("Environment persistence") && !g.contains("mise"));
+        let f = Facts { gpus: "none".into(), clone: Some(("/w/app".into(), "sandbox-claude-app".into())), persistent_env: Some("/sandbox/.p.sh".into()), mise: true, ..f };
         let g = guidance(&f);
         assert!(g.contains("no GPU") && g.contains("git fetch sandbox-claude-app") && g.contains("/sandbox/.p.sh"));
+        assert!(g.contains("mise use node@22"));
     }
 }

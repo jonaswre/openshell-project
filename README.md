@@ -61,6 +61,10 @@ policy and the gateway configuration are compiled in.
 - **sbx kits:** v1, v2 and v3 kits from directories, ZIP files, git or OCI
   registries, including the host-bridge capabilities (open URLs, clipboard,
   SSH agent, display).
+- **Project toolchains with mise:** a workspace's `mise.toml` or
+  `.tool-versions` is installed in the sandbox when it is created, so the
+  agent gets the Node, Python, Go or Rust versions the project pins. See
+  [Developer tools (mise)](#developer-tools-mise).
 - **Environments:** `sbxenv.yaml` files for reproducible, multi-part setups.
 - **Agent instructions:** like sbx, every sandbox's `CLAUDE.md` / `AGENTS.md`
   tells the agent how the sandbox works and which kits it has.
@@ -218,6 +222,87 @@ osbx stop claude-app && osbx rm claude-app
 
 A sandbox started without `-d` stops when its last session ends.
 After `osbx setup ssh`, `ssh <sandbox>.sbx` works.
+
+### Developer tools (mise)
+
+The image is provisioned with [mise](https://mise.jdx.dev). Its system config,
+`/etc/mise/config.toml` (embedded in osbx, see `osbx image build`), declares
+the apt packages, the NodeSource repository and the system files under
+`[bootstrap]`, and the image's own tools (`uv`, `docker-agent`) under
+`[tools]`. The build runs `mise bootstrap`, then installs the tools read-only
+under `/usr/local/share/mise`. The other agent CLIs are not managed by mise:
+OpenShell's provider profiles expect Claude Code and Codex at fixed paths, and
+Cursor, Droid, Kiro and Devin only ship install scripts.
+
+#### Your own image provisioning
+
+Add your own packages, apt repositories, system files and tools to the image
+with a mise config of your own. It goes into `/etc/mise/conf.d/` and is
+provisioned in the same steps as the image's config:
+
+```toml
+# ~/.config/osbx/image/mise/team.toml
+[tools]
+"aqua:sharkdp/hyperfine" = "1.19.0"
+
+[bootstrap.packages]
+"apt:postgresql-client" = "latest"
+
+[bootstrap.files."/etc/profile.d/team.sh"]
+content = '''
+export PGHOST=db.internal
+'''
+```
+
+```sh
+osbx image build                               # includes ~/.config/osbx/image/mise/*.toml
+osbx image build --mise-config ./ml-tools.toml # add one more (repeatable)
+```
+
+Every `*.toml` in `~/.config/osbx/image/mise/` is included, in name order,
+then each `--mise-config`. A file that isn't valid TOML stops the build.
+Its `[tools]` are installed read-only for every sandbox.
+
+When a sandbox is created and its workspace has a `mise.toml`, `.mise.toml`,
+`.config/mise.toml` or `.tool-versions` at the top, osbx provisions it there:
+- `mise install` puts the project's pinned tools in the sandbox home
+  (`/sandbox/.local/share/mise`, kept across restarts). With a `mise.lock`
+  it installs `--locked`, falling back to a plain install when the lockfile
+  has no downloads for Linux (one written on a Mac, say).
+- `mise bootstrap --only task` runs the project's `bootstrap` task. Other
+  bootstrap parts (packages, accounts, services) need root and are skipped.
+- mise's [MCP server](https://mise.jdx.dev/mcp.html) (`mise --cd <workspace>
+  mcp`) is added to Claude Code, Codex or Gemini, so the agent can list the
+  project's tools, tasks and environment and run tasks. A server named `mise`
+  loaded with `osbx mcp` takes precedence.
+
+```toml
+# mise.toml in your project
+[tools]
+node = "20"
+python = "3.12"
+go = "1.24"
+
+[tasks.bootstrap]
+run = "npm ci"
+```
+
+Inside the sandbox, every bash, including each command an agent runs, starts
+with the tools and `[env]` variables of the mise config for its directory, as
+in [mise's setup for agents](https://mise.jdx.dev/agents.html):
+non-interactive shells run `mise hook-env` through `BASH_ENV`
+(`/etc/osbx/bash-env.sh`), and interactive shells run `mise activate`. Other
+programs go through mise's shims on `PATH`, which fall back to the image's
+tools (`/usr/bin/node`, `python3`) where nothing is pinned. Every directory in
+the sandbox is trusted, so there's no `mise trust` prompt. Agents are told to
+add tools with `mise use`. After `mise.toml` changes, run
+`osbx exec <sandbox> mise install` or let the agent do it.
+
+The *balanced* policy covers the usual download hosts (GitHub, nodejs.org,
+PyPI, the Go and Rust mirrors) and mise's version index. With *deny-all*, or
+for a tool hosted elsewhere, allow its host with `osbx policy allow network`.
+`osbx policy log <sandbox>` shows what was blocked. A failed install or task
+only prints a warning, and the sandbox still starts.
 
 ### Network policy
 

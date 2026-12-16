@@ -1475,6 +1475,11 @@ pub struct ImageOpts {
     pub no_cache: bool,
     #[arg(long)]
     pub pull: bool,
+    /// [osbx] mise config to provision into the image (repeatable): its
+    /// [bootstrap] packages, apt sources and files, and its [tools]. Files in
+    /// ~/.config/osbx/image/mise/*.toml are always included
+    #[arg(long, value_name = "FILE")]
+    pub mise_config: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
