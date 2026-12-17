@@ -1321,23 +1321,29 @@ pub fn daemon(ctx: &Ctx, cmd: DaemonCmd) -> Result<i32> {
         }
         DaemonCmd::Status { fmt } => {
             let container = gateway::container_state();
-            let reachable = ctx.os.probe_ok(&s(&["status"]));
+            let gateway::Status { reachable, endpoint, socket } = gateway::status(&ctx.os);
+            let healthy = reachable && socket.failure().is_none();
             let v = json!({
-                "running": reachable,
+                "running": healthy,
+                "docker_socket": socket.label(),
                 "container": container,
-                "endpoint": format!("http://127.0.0.1:{}", settings::get_int("daemon.port")),
+                "endpoint": endpoint.unwrap_or_else(|| format!("http://127.0.0.1:{}", settings::get_int("daemon.port"))),
                 "bind_mounts": state::bind_mounts_enabled(),
                 "log_level": settings::get_str("daemon.logLevel"),
             });
             if !out::structured(fmt.get(), &v)? {
                 out::kv(&[
-                    ("Status", if reachable { "running".into() } else { "not running".into() }),
+                    ("Status", if !reachable { "not running" } else if healthy { "running" } else { "degraded" }.into()),
                     ("Container", container.unwrap_or_else(|| "none (external gateway or stopped)".into())),
+                    ("Docker socket", socket.label().into()),
                     ("Bind mounts", if state::bind_mounts_enabled() { "on".into() } else { "off".into() }),
                     ("Log level", settings::get_str("daemon.logLevel")),
                 ]);
+                if let Some((message, fix)) = socket.failure() {
+                    eprintln!("osbx: {message}. Run `{fix}`");
+                }
             }
-            Ok(if reachable { 0 } else { 1 })
+            Ok(if healthy { 0 } else { 1 })
         }
         DaemonCmd::Logs { follow, tail } => {
             let mut a = vec!["logs".to_string(), "--tail".into(), tail.to_string()];

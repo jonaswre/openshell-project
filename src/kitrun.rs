@@ -645,7 +645,7 @@ pub fn add(ctx: &Ctx, name: &str, reference: &str, args: Vec<(Option<String>, St
     // Recreate: remove the old container but keep records, secrets and rules.
     crate::ports::deactivate(&mut rec);
     crate::bridge::stop(&mut rec);
-    ctx.os.run_quiet(&s(&["sandbox", "delete", &rec.id]))?;
+    crate::gateway::lifecycle(&ctx.os, || ctx.os.run_quiet(&s(&["sandbox", "delete", &rec.id])))?;
     if !ctx.os.dry_run {
         state::remove(&rec.name);
     }

@@ -12,6 +12,7 @@
 use crate::openshell::{Openshell, render, s};
 use crate::state;
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -118,6 +119,151 @@ pub fn container_state() -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DockerSocket {
+    External,
+    Unknown,
+    Current,
+    Stale(String),
+    Unavailable,
+}
+
+impl DockerSocket {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Unknown => "unknown",
+            Self::Current => "current",
+            Self::Stale(_) => "stale",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn failure(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Stale(_) => Some(("gateway has a stale Docker socket mount", "docker restart osbx-openshell-gateway")),
+            Self::Unavailable => Some(("cannot inspect the local gateway through docker.sock", "docker info")),
+            _ => None,
+        }
+    }
+}
+
+// Inspect through the exact socket we bind, even when the caller uses a
+// different Docker context. A successful inspect also checks the host end.
+fn local_docker() -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.args(["--host", "unix:///var/run/docker.sock"]);
+    cmd
+}
+
+// Linux marks an unlinked bind source with //deleted in mountinfo. Reading
+// this works with the distroless gateway and requires no tools inside it.
+fn socket_mount(mountinfo: &str, id: &str) -> DockerSocket {
+    for line in mountinfo.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let root = fields.nth(3);
+        if matches!(fields.next(), Some("/run/docker.sock" | "/var/run/docker.sock")) {
+            if root.is_some_and(|s| s.ends_with("//deleted")) {
+                return DockerSocket::Stale(id.into());
+            }
+            return DockerSocket::Current;
+        }
+    }
+    DockerSocket::Unknown
+}
+
+fn socket_status() -> DockerSocket {
+    let Ok(out) = local_docker().args(["container", "inspect", "--format", "{{json .}}", CONTAINER]).output() else {
+        return DockerSocket::Unavailable;
+    };
+    if !out.status.success() {
+        return DockerSocket::Unavailable;
+    }
+    let Ok(info) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return DockerSocket::Unknown;
+    };
+    let (Some(pid), Some(id), Some(mounts)) = (info["State"]["Pid"].as_u64(), info["Id"].as_str(), info["Mounts"].as_array()) else {
+        return DockerSocket::Unknown;
+    };
+    let mounted = |src: &Path, dest: &str| {
+        mounts.iter().any(|m| m["Destination"] == dest && m["Source"].as_str().map(Path::new) == Some(src))
+    };
+    if info["State"]["Status"] != "running"
+        || !mounted(&config_path(), "/etc/openshell/gateway.toml")
+        || !mounted(Path::new("/var/run/docker.sock"), "/var/run/docker.sock")
+    {
+        return DockerSocket::External;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+        Ok(table) => socket_mount(&table, id),
+        Err(_) => DockerSocket::Unknown,
+    }
+}
+
+fn configured_endpoint() -> Option<String> {
+    let config = std::fs::read_to_string(config_path()).ok()?;
+    let parsed = toml::from_str::<toml::Value>(&config).ok()?;
+    let bind = parsed.get("openshell")?.get("gateway")?.get("bind_address")?.as_str()?;
+    let addr: std::net::SocketAddr = bind.parse().ok()?;
+    addr.ip().is_loopback().then(|| format!("http://{addr}"))
+}
+
+pub struct Status {
+    pub reachable: bool,
+    pub endpoint: Option<String>,
+    pub socket: DockerSocket,
+}
+
+/// OpenShell's status request tests its API, independently of its Docker
+/// driver. Only inspect the local container for its own registered endpoint.
+pub fn status(os: &Openshell) -> Status {
+    let Ok(out) = os.stdout(&s(&["status", "-o", "json"])) else {
+        return Status { reachable: false, endpoint: None, socket: DockerSocket::Unknown };
+    };
+    let server = serde_json::from_str::<Value>(&out).unwrap_or_default();
+    let endpoint = server["server"].as_str().map(str::to_owned);
+    let socket = if server["gateway"] == GATEWAY_NAME && endpoint.is_some() && endpoint == configured_endpoint() {
+        socket_status()
+    } else {
+        DockerSocket::External
+    };
+    Status { reachable: true, endpoint, socket }
+}
+
+/// Serialize the probe and repair so simultaneous sandbox launches wait for
+/// one restart. Restart by ID to preserve the original arguments and mounts.
+pub fn recover_socket(os: &Openshell) -> Result<bool> {
+    if os.dry_run || !config_path().is_file() {
+        return Ok(false);
+    }
+    let _lock = state::lock(&dir())?;
+    let DockerSocket::Stale(id) = status(os).socket else {
+        return Ok(false);
+    };
+    eprintln!("osbx: restarting {CONTAINER} to refresh its stale Docker socket mount");
+    let out = local_docker().args(["restart", &id]).output().context("restarting the OpenShell gateway")?;
+    if !out.status.success() {
+        bail!("restarting {CONTAINER} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    for _ in 0..60 {
+        if status(os).socket == DockerSocket::Current {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    bail!("{CONTAINER} did not recover its Docker connection. Check `osbx daemon logs`")
+}
+
+/// Preflight before submitting a lifecycle change. If the socket is replaced
+/// during the request, repair and retry once. Never replay a user's command.
+pub fn lifecycle<T>(os: &Openshell, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let restarted = recover_socket(os)?;
+    match operation() {
+        Err(_) if !restarted && recover_socket(os)? => operation(),
+        result => result,
+    }
+}
+
 fn container_exists() -> bool {
     Command::new("docker")
         .args(["container", "inspect", CONTAINER])
@@ -181,6 +327,16 @@ pub fn down(os: &Openshell, dry_run: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_deleted_docker_mount_signals_a_stale_socket() {
+        let unrelated = "11 10 0:26 /other//deleted /run/other rw - tmpfs tmpfs rw\n";
+        assert_eq!(socket_mount(unrelated, "id"), DockerSocket::Unknown);
+        let current = format!("{unrelated}12 10 0:26 /docker.sock /var/run/docker.sock rw - tmpfs tmpfs rw");
+        assert_eq!(socket_mount(&current, "id"), DockerSocket::Current);
+        let stale = "12 10 0:26 /docker.sock//deleted /run/docker.sock rw - tmpfs tmpfs rw";
+        assert_eq!(socket_mount(stale, "id"), DockerSocket::Stale("id".into()));
+    }
 
     #[test]
     fn config() {

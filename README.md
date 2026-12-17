@@ -702,7 +702,12 @@ osbx skills add jonaswre/openshell-project
 - **No GPU in the sandbox:** run `osbx gpu` to see whether CDI devices are
   found, and `osbx gpu test` to try one. A missing CDI spec is the usual
   cause.
-- **Gateway problems:** `osbx daemon status` and `osbx daemon logs`.
+- **Gateway problems.** Use `osbx daemon status` and `osbx daemon logs`.
+  If Docker replaces its socket while the local gateway keeps running,
+  `osbx daemon status --json` reports `"docker_socket": "stale"` and exits
+  with status 1. The next sandbox operation restarts the managed gateway
+  and verifies the new mount. If the socket changes during a lifecycle
+  request, osbx retries that request once. Agent commands run only once.
 
 ## Development
 

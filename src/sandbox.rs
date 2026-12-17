@@ -8,7 +8,7 @@ use crate::out::{self, FmtArgs};
 use crate::plan::{self, CreateSpec, Tty, WorkspaceMode};
 use crate::spec::{self, WsSpec};
 use crate::state::{self, Record, Workspace};
-use crate::{assets, gpu, mcp, ports, secrets, settings, skills};
+use crate::{assets, gateway, gpu, mcp, ports, secrets, settings, skills};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -106,11 +106,17 @@ pub fn wait_ready(os: &Openshell, id: &str) -> Result<()> {
 /// Start a stopped sandbox (sbx starts stopped sandboxes on run/exec/port
 /// publish), then re-apply policy, secrets and published ports.
 pub fn ensure_running(ctx: &Ctx, rec: &mut Record) -> Result<()> {
-    let phase = ctx.os.phase(&rec.id).with_context(|| format!("sandbox {:?} not found", rec.name))?;
-    if crate::openshell::status_of(&phase) == "running" {
+    let started = gateway::lifecycle(&ctx.os, || {
+        let phase = ctx.os.phase(&rec.id).with_context(|| format!("sandbox {:?} not found", rec.name))?;
+        if crate::openshell::status_of(&phase) == "running" {
+            return Ok(false);
+        }
+        ctx.os.run_quiet(&s(&["sandbox", "start", &rec.id]))?;
+        Ok(true)
+    })?;
+    if !started {
         return Ok(());
     }
-    ctx.os.run_quiet(&s(&["sandbox", "start", &rec.id]))?;
     wait_ready(&ctx.os, &rec.id)?;
     rec.stopped_at = None;
     if state::load(&rec.name).is_some() {
@@ -499,13 +505,13 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         labels: o.labels.clone(),
     };
     let args = plan::create_args(&cs);
-    let created = if o.no_progress { ctx.os.run_quiet(&args) } else { ctx.os.run_ok(&args) };
-    if let Err(e) = created {
-        if !ctx.os.dry_run && ctx.os.sandbox_exists(&id) {
+    gateway::lifecycle(&ctx.os, || {
+        let created = if o.no_progress { ctx.os.run_quiet(&args) } else { ctx.os.run_ok(&args) };
+        if created.is_err() && !ctx.os.dry_run && ctx.os.sandbox_exists(&id) {
             let _ = ctx.os.capture(&s(&["sandbox", "delete", &id]));
         }
-        return Err(e);
-    }
+        created
+    })?;
     wait_ready(&ctx.os, &id)?;
     if !ctx.os.dry_run {
         state::save(&rec)?;
@@ -990,7 +996,7 @@ pub fn ls_cmd(ctx: &Ctx, fmt: &FmtArgs, quiet: bool) -> Result<i32> {
 pub fn stop_one(ctx: &Ctx, rec: &mut Record) -> Result<()> {
     ports::deactivate(rec);
     crate::bridge::stop(rec);
-    ctx.os.run_quiet(&s(&["sandbox", "stop", &rec.id]))?;
+    gateway::lifecycle(&ctx.os, || ctx.os.run_quiet(&s(&["sandbox", "stop", &rec.id])))?;
     rec.stopped_at = Some(netpolicy::now());
     save(ctx, rec)
 }
@@ -1029,7 +1035,7 @@ pub fn rm_one(ctx: &Ctx, rec: &mut Record) -> Result<()> {
         let _ = ctx.os.run_quiet(&s(&["provider", "delete", &sec.provider]));
     }
     if ctx.os.sandbox_exists(&rec.id) {
-        ctx.os.run_quiet(&s(&["sandbox", "delete", &rec.id]))?;
+        gateway::lifecycle(&ctx.os, || ctx.os.run_quiet(&s(&["sandbox", "delete", &rec.id])))?;
     }
     if !ctx.os.dry_run {
         let mut store = Store::load()?;

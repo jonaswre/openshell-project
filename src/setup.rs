@@ -194,11 +194,18 @@ pub fn doctor_checks(os: &Openshell, image: &str, driver: &str) -> Vec<Check> {
             "curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh",
         ),
     }
-    let reachable = os.probe_ok(&s(&["status"]));
+    let crate::gateway::Status { reachable, socket, .. } = crate::gateway::status(os);
     if reachable {
         add("OpenShell", "ok", "gateway (daemon) reachable".into(), "");
     } else {
         add("OpenShell", "fail", "no reachable gateway".into(), "osbx daemon start");
+    }
+    if let Some((message, fix)) = socket.failure() {
+        add("OpenShell", "fail", message.into(), fix);
+    } else if socket == crate::gateway::DockerSocket::Current {
+        add("OpenShell", "ok", "gateway Docker socket mount is current".into(), "");
+    } else if reachable && socket == crate::gateway::DockerSocket::Unknown {
+        add("OpenShell", "warn", "cannot verify the gateway Docker socket mount".into(), "osbx daemon logs");
     }
     let container_cfg = crate::gateway::config_path();
     let dropin = state::gateway_dropin_dir().join(state::DROPIN_NAME);

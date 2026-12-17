@@ -314,7 +314,7 @@ fn run(agent: &'static str, args: &[String]) -> Result<i32> {
     let ctx = ctx(&cfg);
     let env = caller_env(agent);
     let (rec, args, workdir) = {
-        let _lock = Lock::take()?;
+        let _lock = state::lock(&state::state_dir().join("shim"))?;
         prepare(&ctx, &cfg, agent, &cwd, args, &env)?
     };
     let mut cmd: Vec<String> = a.entry.iter().map(|x| x.to_string()).collect();
@@ -725,23 +725,6 @@ impl Drop for StdoutToStderr {
                 libc::close(self.0);
             }
         }
-    }
-}
-
-/// Serializes sandbox creation between shims started at the same time.
-struct Lock(#[allow(dead_code)] std::fs::File);
-
-impl Lock {
-    fn take() -> Result<Self> {
-        let dir = state::state_dir().join("shim");
-        std::fs::create_dir_all(&dir)?;
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("locking the shim state");
-        }
-        Ok(Lock(f))
     }
 }
 

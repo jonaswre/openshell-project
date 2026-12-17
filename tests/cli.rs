@@ -14,7 +14,13 @@ ROOT='@ROOT@'
 printf '%s\n' "$*" >> "$ROOT/log"
 mkdir -p "$ROOT/sb" "$ROOT/prov"
 case "$1 $2" in
+  "status -o") echo '{"gateway":"osbx","server":"http://127.0.0.1:17680","status":"connected"}'; exit 0 ;;
+  "-g remote") echo '{"gateway":"remote","server":"https://remote.example","status":"connected"}'; exit 0 ;;
   "sandbox create")
+    if [ -S "$ROOT/replacement.sock" ]; then
+      mv -f "$ROOT/replacement.sock" "$ROOT/docker.sock"
+      exit 1
+    fi
     shift 2; name=""
     while [ $# -gt 0 ]; do [ "$1" = "--name" ] && name="$2"; shift; done
     echo Ready > "$ROOT/sb/$name"; exit 0 ;;
@@ -266,6 +272,91 @@ fn dry_run_changes_nothing() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("+ "));
     assert!(!e.log().iter().any(|l| l.starts_with("sandbox create")));
     assert!(!e.root.join("state/osbx/sandboxes").exists());
+}
+
+// Exercise the kernel's actual bind-mount view. The docker wrapper routes
+// gateway inspection and restart to this test's disposable container only.
+#[test]
+#[ignore = "requires local Linux Docker and a cached alpine image"]
+fn replaced_docker_socket() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let e = Env::new("socket");
+    let cfg = e.root.join("state/osbx/gateway/gateway.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(&cfg, "[openshell.gateway]\nbind_address = \"127.0.0.1:17680\"\n").unwrap();
+    let sock = e.root.join("docker.sock");
+    let original = UnixListener::bind(&sock).unwrap();
+    let out = Command::new("docker")
+        .args(["run", "--rm", "-d", "--network", "none", "--pull", "never", "-v"])
+        .arg(format!("{}:/var/run/docker.sock", sock.display()))
+        .args(["alpine", "sleep", "90"])
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    struct Container(String);
+    impl Drop for Container {
+        fn drop(&mut self) {
+            let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+        }
+    }
+    let container = Container(String::from_utf8(out.stdout).unwrap().trim().into());
+    let wrapper = e.root.join("bin/docker");
+    std::fs::write(&wrapper, r#"#!/bin/sh
+export PATH="$ORIGINAL_PATH"
+case "$*" in
+  *"container inspect"*)
+    pid=$(docker inspect -f '{{.State.Pid}}' "$TEST_CONTAINER") || exit 1
+    printf '{"Id":"%s","State":{"Status":"running","Pid":%s},"Mounts":[{"Source":"%s","Destination":"/etc/openshell/gateway.toml"},{"Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock"}]}\n' "$TEST_CONTAINER" "$pid" "$TEST_CONFIG" ;;
+  *"restart $TEST_CONTAINER")
+    echo restart >> "$TEST_LOG"
+    exec docker restart -t 1 "$TEST_CONTAINER" ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let path = std::env::var("PATH").unwrap();
+        e.cmd(args)
+            .env("ORIGINAL_PATH", &path)
+            .env("PATH", format!("{}:{path}", e.root.join("bin").display()))
+            .env("TEST_CONTAINER", &container.0)
+            .env("TEST_CONFIG", &cfg)
+            .env("TEST_LOG", e.root.join("log"))
+            .output().unwrap()
+    };
+    let status = || run(&["daemon", "status", "--json"]);
+    let healthy = status();
+    assert!(healthy.status.success());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&healthy.stdout).unwrap()["docker_socket"], "current");
+    drop(original);
+    std::fs::remove_file(&sock).unwrap();
+    let _replacement = UnixListener::bind(&sock).unwrap();
+    let stale = status();
+    assert_eq!(stale.status.code(), Some(1));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&stale.stdout).unwrap()["docker_socket"], "stale");
+    let checks = run(&["diagnose", "--json"]);
+    assert!(String::from_utf8_lossy(&checks.stdout).contains("stale Docker socket"));
+    assert!(run(&["--osbx-dry-run", "create", "shell"]).status.success());
+    assert!(run(&["--gateway", "remote", "daemon", "status"]).status.success());
+    assert!(!e.log().iter().any(|line| line == "restart"));
+
+    // Both clients must see a working gateway after a single restart.
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(&["create", "shell", "--name", "other"]));
+        for created in [run(&["create", "shell"]), other.join().unwrap()] {
+            assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+        }
+    });
+    assert!(status().status.success());
+    assert_eq!(e.log().iter().filter(|line| *line == "restart").count(), 1);
+    assert_eq!(e.log().iter().filter(|line| line.starts_with("sandbox create")).count(), 2);
+
+    // Simulate Docker replacing the socket after the preflight check.
+    e.clear_log();
+    let _next = UnixListener::bind(e.root.join("replacement.sock")).unwrap();
+    let retried = run(&["create", "shell", "--name", "race", "--no-progress"]);
+    assert!(retried.status.success(), "{}", String::from_utf8_lossy(&retried.stderr));
+    assert_eq!(e.log().iter().filter(|line| *line == "restart").count(), 1);
+    assert_eq!(e.log().iter().filter(|line| line.starts_with("sandbox create")).count(), 2);
 }
 
 #[test]

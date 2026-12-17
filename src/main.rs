@@ -361,7 +361,7 @@ fn setup(ctx: &Ctx, no_bind_mounts: bool, skip_image: bool, package_gateway: boo
             settings::set("daemon.bindMounts", "false")?;
         }
         commands::daemon_up(ctx)?;
-    } else {
+    } else if !gateway::recover_socket(&ctx.os)? {
         eprintln!("osbx: gateway already running");
     }
     let image = settings::get_str("sandbox.image");
