@@ -185,7 +185,9 @@ RUN set -eux; \
 LABEL org.opencontainers.image.title="osbx-gpu-agent" \
       org.opencontainers.image.description="CUDA agent image for osbx/OpenShell sandboxes"
 
+# Landlock blocks /var/tmp, where SQLite tries to write during Codex startup.
 ENV HOME=/sandbox \
+    SQLITE_TMPDIR=/tmp \
     PATH=/sandbox/.local/share/mise/shims:/usr/local/share/mise/shims:${PATH} \
     BASH_ENV=/etc/osbx/bash-env.sh \
     CLAUDE_ENV_FILE=/sandbox/.sandbox-persistent.sh
