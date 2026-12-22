@@ -1,7 +1,7 @@
 # osbx base sandbox policy (OpenShell policy schema v1).
 #
-# Filesystem: system paths are read-only; /sandbox (the agent's home) and
-# /tmp are read-write. osbx adds each workspace's in-sandbox path at create
+# Filesystem: system paths are read-only; /sandbox (the agent's home), /tmp
+# and /var/tmp are read-write. osbx adds each workspace's path at create
 # time (read-write, or read-only for `PATH:ro`). OpenShell adds NVIDIA device
 # nodes (/dev/nvidia*) at runtime when the sandbox requests a GPU.
 #
@@ -22,12 +22,26 @@ filesystem_policy:
     - /opt
     - /proc
     - /var/log
+    - /dev/zero
+    - /dev/random
     - /dev/urandom
+    # lscpu reads CPU topology. Node uses cgroup v2 limits and usage to size its heap
+    # and report available memory.
+    - /sys/devices/system/cpu
+    - /sys/fs/cgroup/memory.max
+    - /sys/fs/cgroup/memory.high
+    - /sys/fs/cgroup/memory.current
   read_write:
     - /sandbox
     - /tmp
+    - /var/tmp
     - /dev/null
+    - /dev/full
     - /dev/shm
+    # Agent shell tools allocate a PTY, open its slave and use the controlling terminal.
+    - /dev/ptmx
+    - /dev/pts
+    - /dev/tty
 
 landlock:
   compatibility: best_effort

@@ -151,6 +151,34 @@ fn run_mounts_cwd_at_host_path_and_execs_agent() {
 }
 
 #[test]
+fn agent_policy_scopes_device_and_system_access() {
+    let e = Env::new("agent-fs");
+    e.ok(&["create", "--name", "agent-fs", "antigravity", "."]);
+    let policy = e.ok(&["policy", "show", "agent-fs"]);
+    let policy: serde_json::Value = serde_yaml::from_str(&policy).unwrap();
+    let fs = &policy["filesystem_policy"];
+    let read_only = fs["read_only"].as_array().unwrap();
+    let writable = fs["read_write"].as_array().unwrap();
+    for path in [
+        "/dev/zero",
+        "/dev/random",
+        "/sys/devices/system/cpu",
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory.high",
+        "/sys/fs/cgroup/memory.current",
+    ] {
+        assert!(read_only.iter().any(|entry| entry == path), "missing {path} in {read_only:?}");
+        assert!(!writable.iter().any(|entry| entry == path), "{path} should be read-only");
+    }
+    for path in ["/dev/ptmx", "/dev/pts", "/dev/tty", "/dev/full", "/var/tmp"] {
+        assert!(writable.iter().any(|entry| entry == path), "missing {path} in {writable:?}");
+    }
+    for path in ["/dev", "/sys", "/sys/fs/cgroup", "/sys/bus/pci/devices"] {
+        assert!(!read_only.iter().chain(writable).any(|entry| entry == path), "unexpected access to {path}");
+    }
+}
+
+#[test]
 fn run_reattaches_by_name_without_agent() {
     let e = Env::new("reattach");
     e.live_mounts();

@@ -773,6 +773,11 @@ osbx skills add jonaswre/openshell-project
 - **Start with `osbx diagnose`.** It checks each link in the chain: Docker,
   the OpenShell CLI, the gateway, the image and GPUs.
 - **See what osbx does:** run any command with `-D`.
+- **`open /dev/ptmx: permission denied` when an agent runs a shell command.**
+  Update the osbx CLI and run `osbx policy refresh` while the sandbox is
+  running. This updates all running sandboxes. Save your work, run
+  `osbx stop <name>`, then repeat your original `osbx run` command.
+  OpenShell applies the new terminal permissions at sandbox startup.
 - **A request is blocked:** check `osbx policy log` and
   `osbx policy approval ls`, then `osbx policy allow network HOST`.
 - **No GPU in the sandbox:** run `osbx gpu` to see whether CDI devices are
