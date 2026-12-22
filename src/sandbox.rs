@@ -797,6 +797,9 @@ pub fn create_cmd(ctx: &Ctx, positional: &[String], opts: &SandboxOpts) -> Resul
 }
 
 pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
+    if a.tailcat && a.detach && a.rm {
+        bail!("--rm requires a foreground Tailcat session");
+    }
     if a.new || a.detach_keys.is_some() {
         return Err(cloud_only(if a.new { "--new" } else { "--detach-keys" }));
     }
@@ -841,7 +844,7 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
                         name,
                         workspaces: wss,
                         opts: o,
-                        detached: a.detach,
+                        detached: a.detach && !a.tailcat,
                         kits: sel.kits,
                         kit_args: sel.kit_args,
                         mounts: sel.mounts,
@@ -863,13 +866,8 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
         None
     };
     ensure_running(ctx, &mut rec)?;
-    if a.detach {
-        if !rec.detached {
-            rec.detached = true;
-            save(ctx, &rec)?;
-        }
-        println!("{}", rec.name);
-        return Ok(0);
+    if a.detach && !a.tailcat {
+        return mark_detached(ctx, &mut rec);
     }
 
     let env = spec::merge_env(&o.env_file, &o.env, &spec::env_lookup)?;
@@ -879,18 +877,30 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
         None => rec.workdir.clone(),
     };
     let code = if let Some(session) = tailcat_session {
-        crate::proxy::run(ctx, &rec, session, &workdir, &env, &a.agent_args)
+        crate::proxy::run(ctx, &rec, session, &workdir, &env, a)
     } else {
         let argv = launch_argv(&rec, !a.no_yolo, &a.agent_args);
         let _session = state::attach(&rec.name);
         ctx.os.run(&plan::exec_args(&rec.id, &workdir, Tty::Auto, &env, &argv))
     };
+    if a.detach && matches!(code, Ok(0)) {
+        return mark_detached(ctx, &mut rec);
+    }
     if a.rm && code.is_ok() {
         rm_one(ctx, &mut rec)?;
     } else {
         auto_stop(ctx, &mut rec);
     }
     code
+}
+
+fn mark_detached(ctx: &Ctx, rec: &mut Record) -> Result<i32> {
+    if !rec.detached {
+        rec.detached = true;
+        save(ctx, rec)?;
+    }
+    println!("{}", rec.name);
+    Ok(0)
 }
 
 /// The agent command for a session: a kit workload's launch contract, or
@@ -1018,6 +1028,9 @@ pub fn stop_one(ctx: &Ctx, rec: &mut Record) -> Result<()> {
     ports::deactivate(rec);
     crate::bridge::stop(rec);
     gateway::lifecycle(&ctx.os, || ctx.os.run_quiet(&s(&["sandbox", "stop", &rec.id])))?;
+    if !ctx.os.dry_run {
+        crate::proxy::stop(&rec.name)?;
+    }
     rec.stopped_at = Some(netpolicy::now());
     save(ctx, rec)
 }
@@ -1046,6 +1059,9 @@ pub fn stop_cmd(ctx: &Ctx, names: &[String], fmt: &FmtArgs) -> Result<i32> {
 
 /// Remove a sandbox and everything osbx created for it.
 pub fn rm_one(ctx: &Ctx, rec: &mut Record) -> Result<()> {
+    if !ctx.os.dry_run {
+        crate::proxy::stop(&rec.name)?;
+    }
     ports::deactivate(rec);
     crate::bridge::stop(rec);
     if let Some(c) = &rec.clone {
@@ -1235,6 +1251,7 @@ pub fn inspect_cmd(ctx: &Ctx, name: &str, fmt: &FmtArgs) -> Result<i32> {
         "skills": rec.skills,
         "mcp": rec.static_mcp,
         "detached": rec.detached,
+        "tailcat_port": crate::proxy::detached_port(&rec.name),
         "created_at": (rec.created_at > 0).then(|| out::rfc3339(rec.created_at)),
     });
     if out::structured(fmt.get(), &v)? {

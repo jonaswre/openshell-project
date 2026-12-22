@@ -1,55 +1,155 @@
 //! CLIProxyAPI over Tailcat. Tailcat starts a fixed handler
 //! per connection, so there is no unauthenticated listener on the server.
 
-use crate::{agents, cli::ProxyCmd, http, out, plan, sandbox, state};
+use crate::cli::{ProxyCmd, RunArgs};
+use crate::{agents, http, out, plan, ports, sandbox, state};
 use anyhow::{Context, Result, bail};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const ROUTER_PORT: u16 = 3774;
 
-/// GPU side. The address is passed only to the local Tailcat process.
-struct Forward(Child);
+/// A detached Tailcat process outlives the command that started it. Never
+/// store the address. Check the process start time before trusting a PID.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Tunnel {
+    pid: u32,
+    started: u64,
+    port: u16,
+}
 
-impl Drop for Forward {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+fn started(pid: u32) -> Option<u64> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22, counting from the state after the parenthesized process name.
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    // Detached children are session leaders (field 6).
+    if fields.next()? == "Z" || fields.nth(2)?.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    fields.nth(15)?.parse().ok()
+}
+
+fn detached(dir: &Path) -> Option<Tunnel> {
+    let bytes = std::fs::read(dir.join("tailcat")).ok()?;
+    let tunnel: Tunnel = serde_json::from_slice(&bytes).ok()?;
+    (started(tunnel.pid) == Some(tunnel.started)).then_some(tunnel)
+}
+
+pub fn detached_port(name: &str) -> Option<u16> {
+    detached(&state::sessions_dir(name)).map(|t| t.port)
+}
+
+pub fn stop(name: &str) -> Result<()> {
+    stop_in(&state::sessions_dir(name))
+}
+
+fn stop_in(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let _lock = state::lock(dir)?;
+    if let Some(tunnel) = detached(dir) {
+        // SAFETY: this is the specific Tailcat process recorded at startup.
+        if unsafe { libc::kill(tunnel.pid as i32, libc::SIGTERM) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error).context("stopping Tailcat");
+            }
+        }
+    }
+    match std::fs::remove_file(dir.join("tailcat")) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
     }
 }
 
-fn forward(no_input: bool) -> Result<(Forward, u16)> {
-    let address = out::read_secret("Temporary Tailcat address", no_input)?;
-    if !address.starts_with("tc") || address.len() < 32 || !address.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
-        bail!("expected the temporary tc… address printed by osbx proxy serve --tailcat");
+/// Keep responsibility for reaping the child until a detached launch succeeds.
+struct Tailcat {
+    child: Child,
+    keep: bool,
+}
+
+impl Tailcat {
+    fn spawn(mut cmd: Command) -> Result<Self> {
+        let child = cmd.stderr(Stdio::piped()).spawn().context("starting tailcat (requires Tailcat 0.8 or newer)")?;
+        Ok(Self { child, keep: false })
     }
-    let mut cmd = Command::new("tailcat");
-    cmd.args(["--key=new", "forward", &address, "0:3774"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "linux")]
-    // SAFETY: only the prctl syscall runs between fork and exec. Close the
-    // forwarding process even if osbx is killed without dropping its guard.
+
+    /// Called under the directory lock, after the listener is ready.
+    fn persist(&mut self, dir: &Path, port: u16) -> Result<()> {
+        let pid = self.child.id();
+        let started = started(pid).context("Tailcat exited during startup")?;
+        let tunnel = Tunnel { pid, started, port };
+        let tmp = dir.join("tailcat.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&tunnel)?)?;
+        std::fs::rename(tmp, dir.join("tailcat"))?;
+        self.keep = true;
+        Ok(())
+    }
+}
+
+impl Drop for Tailcat {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn background(cmd: &mut Command) {
+    // SAFETY: setsid is async-signal-safe. Neither the tunnel nor the T3
+    // exec session should receive a hangup from the launching terminal.
     unsafe {
         cmd.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+            if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let mut child = Forward(cmd.spawn().context("starting tailcat (requires Tailcat 0.8 or newer)")?);
-    // Tailcat reports the OS-assigned loopback port once bind succeeds.
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+}
+
+fn forward(no_input: bool, detach: bool) -> Result<(Tailcat, u16)> {
+    let address = out::read_secret("Temporary Tailcat address", no_input)?;
+    if !address.starts_with("tc") || address.len() < 32 || !address.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+        bail!("expected the temporary tc… address printed by osbx proxy serve --tailcat");
+    }
+    let mut cmd = Command::new("tailcat");
+    if detach {
+        background(&mut cmd);
+    }
+    cmd.args(["--key=new", "forward", &address, "0:3774"]).stdin(Stdio::null());
+    #[cfg(target_os = "linux")]
+    if !detach {
+        // SAFETY: only the prctl syscall runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut forward = Tailcat::spawn(cmd)?;
     let mut line = String::new();
-    BufReader::new(child.0.stderr.as_mut().unwrap()).read_line(&mut line)?;
+    BufReader::new(forward.child.stderr.as_mut().unwrap()).read_line(&mut line)?;
     let port = line.strip_prefix("# forwarding 127.0.0.1:")
         .and_then(|s| s.split_once(" -> "))
         .and_then(|(port, _)| port.parse().ok())
         .context("Tailcat failed to bind; check the temporary address and Tailcat version")?;
-    Ok((child, port))
+    Ok((forward, port))
 }
 
 pub fn run(
@@ -58,27 +158,105 @@ pub fn run(
     session: state::Session,
     workdir: &str,
     env: &[(String, String)],
-    extra: &[String],
+    args: &RunArgs,
 ) -> Result<i32> {
     if ctx.os.dry_run {
         eprintln!("osbx: would forward CLIProxyAPI through Tailcat and start T3");
         return Ok(0);
     }
-    let (tunnel, port) = forward(ctx.no_input)?;
-    session.set_tailcat_port(&rec.name, port)?;
-    let mut argv = vec!["/usr/bin/node".into(), "-e".into(), include_str!("../assets/tailcat.cjs").into(), port.to_string()];
-    argv.extend(agents::find("t3").unwrap().argv(false, extra));
-    let result = sandbox::apply_policy(ctx, rec).and_then(|()| {
-        ctx.os.run(&plan::exec_args(&rec.id, workdir, plan::Tty::Auto, env, &argv))
-    });
+    let mut new_tunnel = None;
+    let port = if let Some(port) = detached_port(&rec.name) {
+        port
+    } else {
+        if !state::tailcat_ports(&rec.name).is_empty() {
+            bail!("a Tailcat session is already running in {}", rec.name);
+        }
+        let (forward, port) = forward(ctx.no_input, args.detach)?;
+        session.set_tailcat_port(&rec.name, port)?;
+        new_tunnel = Some(forward);
+        port
+    };
+    let resume = new_tunnel.is_none();
+    let mut options = serde_json::json!({"port": port, "detached": args.detach, "resume": resume});
+    if args.detach || resume {
+        let server_port = rec.env.iter().find(|(k, _)| k == "T3CODE_PORT").and_then(|(_, v)| v.parse().ok()).unwrap_or(3773);
+        options["baseUrl"] = ports::local_url(rec, server_port)?.into();
+    }
+    let mut argv = vec!["/usr/bin/node".into(), "-e".into(), include_str!("../assets/tailcat.cjs").into(), options.to_string()];
+    argv.extend(agents::find("t3").unwrap().argv(false, &args.agent_args));
+    let result = (|| {
+        if new_tunnel.is_some() {
+            sandbox::apply_policy(ctx, rec)?;
+        }
+        if args.detach {
+            let cmd = ctx.os.command(&plan::exec_args(&rec.id, workdir, plan::Tty::Off, env, &argv));
+            let url = start_background(cmd)?;
+            if let Some(forward) = &mut new_tunnel {
+                let dir = state::sessions_dir(&rec.name);
+                let _lock = state::lock(&dir)?;
+                forward.persist(&dir, port)?;
+            }
+            eprintln!("T3 Code: {url}");
+            Ok(0)
+        } else {
+            ctx.os.run(&plan::exec_args(&rec.id, workdir, plan::Tty::Auto, env, &argv))
+        }
+    })();
+    let cleanup = new_tunnel.as_ref().is_some_and(|forward| !forward.keep);
+    drop(new_tunnel);
     drop(session);
-    drop(tunnel);
-    if ctx.os.phase(&rec.id).is_some_and(|phase| crate::openshell::status_of(&phase) == "running") {
+    if cleanup && ctx.os.phase(&rec.id).is_some_and(|phase| crate::openshell::status_of(&phase) == "running") {
         if let Err(e) = sandbox::apply_policy(ctx, rec) {
             eprintln!("osbx: could not refresh policy after closing Tailcat: {e:#}");
         }
     }
     result
+}
+
+/// The sandbox launcher sends one ready line after its HTTP check. Keep the
+/// pairing link in the terminal, never in a background process log.
+fn start_background(mut cmd: Command) -> Result<String> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_secs(120)))?;
+    background(&mut cmd);
+    cmd.stdout(OwnedFd::from(writer.try_clone()?)).stderr(OwnedFd::from(writer));
+    let mut child = cmd.spawn().context("starting T3 in the background")?;
+    drop(cmd);
+    let startup = (|| {
+        for line in BufReader::new(reader).lines() {
+            let line = line.context("waiting for T3 to start")?;
+            if let Some(url) = line.strip_prefix("OSBX_T3_READY ") {
+                return Ok(url.to_string());
+            }
+            eprintln!("{line}");
+        }
+        bail!("Tailcat session exited before T3 was ready")
+    })();
+    if startup.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    startup
+}
+
+fn serve_background(mut cmd: Command, port: u16) -> Result<i32> {
+    let dir = state::state_dir().join("proxy");
+    let _lock = state::lock(&dir)?;
+    if detached(&dir).is_some() {
+        bail!("a detached proxy is already running; use osbx proxy stop before starting a new one");
+    }
+    background(&mut cmd);
+    let mut server = Tailcat::spawn(cmd)?;
+    let stderr = server.child.stderr.take().unwrap();
+    for line in BufReader::new(stderr).lines() {
+        let line = line?;
+        if let Some((_, address)) = line.split_once("Server listening with new address: ") {
+            server.persist(&dir, port)?;
+            println!("{address}");
+            return Ok(0);
+        }
+    }
+    bail!("Tailcat exited before publishing the temporary address")
 }
 
 fn token() -> Result<String> {
@@ -105,7 +283,11 @@ pub fn command(cmd: ProxyCmd, dry_run: bool) -> Result<i32> {
         return Ok(0);
     }
     match cmd {
-        ProxyCmd::Serve { direct_port, .. } => {
+        ProxyCmd::Stop => {
+            stop_in(&state::state_dir().join("proxy"))?;
+            Ok(0)
+        }
+        ProxyCmd::Serve { direct_port, detach, .. } => {
             token()?;
             let port = direct_port.unwrap_or(ROUTER_PORT);
             TcpStream::connect(("127.0.0.1", port)).with_context(|| format!("connecting to the trusted proxy on 127.0.0.1:{port}"))?;
@@ -113,6 +295,9 @@ pub fn command(cmd: ProxyCmd, dry_run: bool) -> Result<i32> {
             child.args(["serve", "--key=new", "exec", "--"]).arg(std::env::current_exe()?).args(["proxy", "request"]);
             if let Some(port) = direct_port {
                 child.arg("--direct-port").arg(port.to_string());
+            }
+            if detach {
+                return serve_background(child, port);
             }
             eprintln!("osbx: use the temporary address with 'osbx run t3 --tailcat'. Stop this process to revoke access.");
             Err(child.exec()).context("starting tailcat (requires Tailcat 0.8 or newer)")

@@ -78,6 +78,17 @@ fn bracket(addr: &str) -> String {
     if addr.contains(':') { format!("[{addr}]") } else { addr.to_string() }
 }
 
+pub fn local_url(rec: &Record, sandbox_port: u16) -> Result<String> {
+    let binding = rec.ports.iter().find(|p| p.sandbox_port == sandbox_port && is_active(p))
+        .with_context(|| format!("no active forward for port {sandbox_port}; check osbx port ls {}", rec.name))?;
+    let host = match binding.host_ip.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        ip => ip,
+    };
+    Ok(format!("http://{}:{}", bracket(host), binding.host_port))
+}
+
 fn spawn(os: &Openshell, id: &str, addr: &str, host_port: u16, sandbox_port: u16) -> Result<u32> {
     let (cfg, alias) = ssh_config(os, id)?;
     let fwd = format!("{}:{host_port}:127.0.0.1:{sandbox_port}", bracket(addr));

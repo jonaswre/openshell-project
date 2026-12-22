@@ -266,28 +266,35 @@ with its local port.
 ```sh
 python3 setup.py          # reuse the router key or securely enter a client key
 python3 setup.py --check  # read-only validation
-osbx proxy serve --tailcat
+osbx proxy serve --tailcat -d
 ```
 
-Keep the server terminal open. Anyone holding the printed `tc…` address
-can use the model endpoints while it runs. Stop it with Ctrl+C to revoke
-the address. Each start generates a new one. The proxy accepts model
-discovery and inference routes and rejects management requests.
+Copy the printed `tc…` address. Anyone holding it can use the model
+endpoints until you run `osbx proxy stop` on the trusted server. The
+detached server prints the address once. Each start generates a new one.
+The proxy accepts model discovery and inference routes and rejects
+management requests.
 
 On the **GPU host**, run these commands from your project with the gateway
 running and the updated image built.
 
 ```sh
-osbx run t3 --tailcat
+osbx run -d --name dev t3 --tailcat
 ```
 
-Paste the address at the hidden prompt. Open the local URL printed by T3.
+Paste the address at the hidden prompt. Once T3 is ready, osbx prints a
+local pairing link on stderr and the sandbox name on stdout. You can close
+both terminals. The tunnel stays up even if T3 exits.
 osbx also accepts the address over stdin. It passes the address to the local
 Tailcat process as a command argument, so other users who can inspect its
 process arguments can see it. The sandbox receives a local endpoint and
 placeholder values. All three agents use the tunnel automatically.
 
-The forward runs with the session. Use `--tailcat` again when resuming.
+Run `osbx run -d --name dev --tailcat` again to get a new pairing link or
+restart T3 over the same tunnel. `osbx stop dev` and `osbx rm -f dev` close
+the GPU host's tunnel. After a stop or reboot, supply the address again.
+Omit `-d` on either machine to run that side in the foreground.
+
 T3 keeps the tunnel's settings and history in `/sandbox/.t3-tailcat`,
 separate from ordinary T3 sessions. On a live USB, that history lasts as
 long as the sandbox storage does.

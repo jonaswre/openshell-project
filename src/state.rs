@@ -304,7 +304,7 @@ pub fn remove(name: &str) {
 
 // ----------------------------------------------------------------- sessions
 
-fn sessions_dir(name: &str) -> PathBuf {
+pub fn sessions_dir(name: &str) -> PathBuf {
     state_dir().join("sessions").join(name)
 }
 
@@ -341,6 +341,7 @@ pub fn tailcat_ports(name: &str) -> Vec<u16> {
             }
             std::fs::read_to_string(entry.path()).ok()?.parse().ok()
         })
+        .chain(crate::proxy::detached_port(name))
         .collect()
 }
 

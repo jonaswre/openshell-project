@@ -647,6 +647,7 @@ pub fn add(ctx: &Ctx, name: &str, reference: &str, args: Vec<(Option<String>, St
     crate::bridge::stop(&mut rec);
     crate::gateway::lifecycle(&ctx.os, || ctx.os.run_quiet(&s(&["sandbox", "delete", &rec.id])))?;
     if !ctx.os.dry_run {
+        crate::proxy::stop(&rec.name)?;
         state::remove(&rec.name);
     }
     let detached = rec.detached;

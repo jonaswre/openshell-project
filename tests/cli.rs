@@ -36,6 +36,11 @@ case "$1 $2" in
   "sandbox stop") echo Stopped > "$ROOT/sb/$3"; exit 0 ;;
   "sandbox start") echo Ready > "$ROOT/sb/$3"; exit 0 ;;
   "sandbox exec")
+    case "$*" in
+      *"/usr/bin/node -e "*)
+        echo 'OSBX_T3_READY http://127.0.0.1:3773/pair#test'
+        exit 0 ;;
+    esac
     [ -f "$ROOT/exit" ] && exit "$(cat "$ROOT/exit")"; exit 0 ;;
   "provider list") ls "$ROOT/prov"; exit 0 ;;
   "provider create")
@@ -161,6 +166,50 @@ fn run_reattaches_by_name_without_agent() {
     assert_eq!(e.find("sandbox stop"), format!("sandbox stop {id}"));
     // A mismatched agent is refused.
     assert!(!e.osbx(&["run", "claude", "--name", "my.proj"]).status.success());
+}
+
+#[test]
+fn detached_tailcat_survives_t3_exit_and_reuses_the_forward_until_stop() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = Env::new("tailcat");
+    let bin = e.root.join("bin");
+    let tailcat = bin.join("tailcat");
+    std::fs::write(&tailcat, r#"#!/bin/sh
+echo '# forwarding 127.0.0.1:45678 -> remote localhost:3774' >&2
+exec sleep 30
+"#).unwrap();
+    std::fs::set_permissions(&tailcat, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Stand in for a live SSH port forward without binding a host port.
+    let mut ssh = Command::new("sh").args(["-c", "read -r line", "ssh"]).stdin(Stdio::piped()).spawn().unwrap();
+    e.ok(&["create", "--name", "dev", "shell"]);
+    let path = e.root.join("state/osbx/sandboxes/dev.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["agent"] = "t3".into();
+    record["ports"] = serde_json::json!([{
+        "host_ip":"127.0.0.1", "host_port":3773, "sandbox_port":3773, "proto":"tcp4", "pid":ssh.id()
+    }]);
+    std::fs::write(path, record.to_string()).unwrap();
+    let args = ["run", "-d", "--tailcat", "--name", "dev"];
+    let mut child = e.cmd(&args)
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let address = "tcTemporaryTestAddressOnly1234567890";
+    writeln!(child.stdin.take().unwrap(), "{address}").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(result.stdout, b"dev\n");
+    let tunnel = e.root.join("state/osbx/sessions/dev/tailcat");
+    let saved = std::fs::read_to_string(&tunnel).unwrap();
+    assert!(!saved.contains(address));
+    assert!(!e.log().join("\n").contains(address));
+    assert_eq!(e.ok(&args), "dev\n"); // No address on stdin this time.
+    assert_eq!(std::fs::read_to_string(&tunnel).unwrap(), saved);
+    e.ok(&["stop", "dev"]);
+    assert!(!tunnel.exists());
+    ssh.wait().unwrap();
 }
 
 #[test]

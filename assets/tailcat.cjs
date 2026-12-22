@@ -6,7 +6,8 @@ const fs = require("node:fs");
 const net = require("node:net");
 const { setTimeout: delay } = require("node:timers/promises");
 
-const [port, binary, ...args] = process.argv.slice(1);
+const { port, detached, resume, baseUrl } = JSON.parse(process.argv[1]);
+const [binary, ...args] = process.argv.slice(2);
 const profile = "/sandbox/.t3-tailcat";
 const settings = profile + "/userdata/settings.json";
 const origin = "http://127.0.0.1:" + (process.env.T3CODE_PORT || 3773);
@@ -96,15 +97,24 @@ exec /usr/local/bin/agy "$@"
     write(settings, JSON.stringify(data, null, 2) + "\n");
 }
 
+async function listening() {
+    const response = await fetch(origin, { signal: AbortSignal.timeout(2000) }).catch(() => null);
+    await response?.body?.cancel();
+    return response?.ok;
+}
+
+function reportReady() {
+    const pairing = execFileSync(binary, [
+        "auth", "pairing", "create", "--base-url", baseUrl, "--json",
+    ], { encoding: "utf8", timeout: 10000 });
+    const link = JSON.parse(pairing).pairUrl;
+    if (!link) throw new Error("T3 did not return a pairing link");
+    console.log((detached ? "OSBX_T3_READY " : "T3 Code: ") + link);
+}
+
 // T3's installation probe alone leaves Antigravity waiting for a user to
 // click Connect. Refresh the catalog through the local T3 control plane.
 async function refreshAntigravity() {
-    for (let attempt = 0; attempt < 30; attempt++) {
-        const response = await fetch(origin, { signal: AbortSignal.timeout(2000) }).catch(() => null);
-        await response?.body?.cancel();
-        if (response?.ok) break;
-        await delay(1000);
-    }
     const token = execFileSync(binary, [
         "auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "2m", "--token-only",
     ], { encoding: "utf8", timeout: 10000 }).trim();
@@ -125,20 +135,45 @@ async function refreshAntigravity() {
     };
     ws.onclose = () => {
         clearTimeout(timer);
-        if (!ready) console.error("osbx: refresh Antigravity models in T3 provider settings");
+        if (!ready && !detached) console.error("osbx: refresh Antigravity models in T3 provider settings");
     };
 }
 
 async function start() {
-    await configure(await localGateway());
     process.env.T3CODE_HOME = profile;
-    const server = spawn(binary, args, { stdio: "inherit" });
+    if ((detached || resume) && await listening()) {
+        if (!resume) throw new Error("T3 already has a listener on " + origin);
+        reportReady();
+        return;
+    }
+    await configure(await localGateway());
+    const server = spawn(binary, args, { stdio: detached ? "ignore" : "inherit" });
     server.on("error", error => { throw error; });
     server.on("exit", code => process.exit(code ?? 1));
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
         process.on(signal, () => server.kill(signal));
     }
-    refreshAntigravity().catch(() => console.error("osbx: refresh Antigravity models in T3 provider settings"));
+    for (let attempt = 0; attempt < 30; attempt++) {
+        if (await listening()) {
+            if (detached) {
+                try {
+                    reportReady();
+                } catch (error) {
+                    server.kill();
+                    throw error;
+                }
+            }
+            refreshAntigravity().catch(() => {
+                if (!detached) console.error("osbx: refresh Antigravity models in T3 provider settings");
+            });
+            return;
+        }
+        await delay(1000);
+    }
+    if (detached) {
+        server.kill();
+        throw new Error("T3 did not respond on " + origin);
+    }
 }
 
 start().catch(error => {

@@ -317,10 +317,15 @@ pub enum ProxyCmd {
         /// Use an ephemeral Tailcat tunnel
         #[arg(long, required = true)]
         tailcat: bool,
+        /// Keep serving in the background and print the temporary address
+        #[arg(short, long)]
+        detach: bool,
         /// Use stock CLIProxyAPI on this loopback port instead of the T3 router on 3774
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         direct_port: Option<u16>,
     },
+    /// Stop the detached CLIProxyAPI server and revoke its Tailcat address
+    Stop,
     /// Handle one request on stdin/stdout for Tailcat's exec service
     #[command(hide = true)]
     Request {
@@ -522,11 +527,11 @@ pub struct RunArgs {
     pub positional: Vec<String>,
     #[command(flatten)]
     pub opts: SandboxOpts,
-    /// Start the sandbox and print its name without opening an agent session
+    /// Start the sandbox and print its name. With --tailcat, also run T3 in the background
     #[arg(short = 'd', long)]
     pub detach: bool,
     /// [osbx] Connect T3 to a trusted CLIProxyAPI server (Tailcat address on stdin)
-    #[arg(long, conflicts_with = "detach")]
+    #[arg(long)]
     pub tailcat: bool,
     /// Remove the sandbox after the agent session exits
     #[arg(long)]
