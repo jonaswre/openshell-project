@@ -317,6 +317,33 @@ pub struct Session {
     path: PathBuf,
 }
 
+impl Session {
+    /// Only the local port is needed when re-rendering a live session's policy.
+    pub fn set_tailcat_port(&self, name: &str, port: u16) -> Result<()> {
+        let _lock = lock(&sessions_dir(name))?;
+        if !tailcat_ports(name).is_empty() {
+            anyhow::bail!("a Tailcat session is already running in {name}");
+        }
+        std::fs::write(&self.path, port.to_string())?;
+        Ok(())
+    }
+}
+
+pub fn tailcat_ports(name: &str) -> Vec<u16> {
+    std::fs::read_dir(sessions_dir(name))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            if !alive(pid) {
+                return None;
+            }
+            std::fs::read_to_string(entry.path()).ok()?.parse().ok()
+        })
+        .collect()
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);

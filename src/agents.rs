@@ -1,4 +1,4 @@
-//! Agents that `osbx run AGENT` launches: sbx's built-in set plus `gemini`.
+//! Built-in launch targets for `osbx run AGENT`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Agent {
@@ -29,6 +29,21 @@ pub const AGENTS: &[Agent] = &[
         defaults: &["--dangerously-bypass-approvals-and-sandbox"],
         yolo: &["--dangerously-bypass-approvals-and-sandbox"],
         services: &["openai"],
+    },
+    Agent {
+        name: "antigravity",
+        entry: &["agy"],
+        defaults: &["--dangerously-skip-permissions"],
+        yolo: &["--dangerously-skip-permissions"],
+        services: &[],
+    },
+    Agent {
+        name: "t3",
+        // `t3 serve` skips workspace registration, even in a project directory.
+        entry: &["t3", "--no-browser", "--host", "127.0.0.1", "--auto-bootstrap-project-from-cwd"],
+        defaults: &[],
+        yolo: &[],
+        services: &["anthropic", "openai"],
     },
     Agent { name: "copilot", entry: &["copilot"], defaults: &["--yolo"], yolo: &["--yolo"], services: &["github"] },
     Agent { name: "cursor", entry: &["cursor-agent"], defaults: &["--yolo"], yolo: &["--yolo"], services: &["cursor"] },
@@ -105,6 +120,10 @@ mod tests {
         assert_eq!(c.argv(true, &s(&["-c"])), ["claude", "--dangerously-skip-permissions", "-c"]);
         assert_eq!(c.argv(true, &s(&["explain"])), ["claude", "explain"]);
         assert_eq!(c.argv(false, &[]), ["claude"]);
+        let agy = find("antigravity").unwrap();
+        assert_eq!(agy.argv(false, &[]), ["agy"]);
+        assert_eq!(agy.argv(true, &s(&["login", "--no-browser"])), ["agy", "login", "--no-browser"]);
+        assert_eq!(agy.argv(true, &s(&["-p", "review"])), ["agy", "--dangerously-skip-permissions", "-p", "review"]);
         let sh = find("shell").unwrap();
         assert_eq!(sh.argv(true, &s(&["-c", "echo hi"])), ["bash", "-l", "-c", "echo hi"]);
         assert_eq!(sh.argv(true, &s(&["script.sh"])), ["bash", "script.sh"]);

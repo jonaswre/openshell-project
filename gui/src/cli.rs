@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 /// Agents osbx ships in its image, in the order the create form offers them.
 pub const AGENTS: &[&str] =
-    &["claude", "codex", "copilot", "cursor", "devin", "docker-agent", "droid", "gemini", "kiro", "opencode", "shell"];
+    &["claude", "codex", "antigravity", "t3", "copilot", "cursor", "devin", "docker-agent", "droid", "gemini", "kiro", "opencode", "shell"];
 
 /// One row of `ls --json`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

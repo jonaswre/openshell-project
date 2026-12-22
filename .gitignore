@@ -1,3 +1,5 @@
 /target
 /dist
 /gui/target
+cliproxy.token
+__pycache__/

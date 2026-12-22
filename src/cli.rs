@@ -284,6 +284,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ProviderCmd,
     },
+    /// [osbx] Share a trusted CLIProxyAPI server with a temporary GPU host
+    Proxy {
+        #[command(subcommand)]
+        cmd: ProxyCmd,
+    },
     /// [osbx] Print an embedded asset (Dockerfile, policy, gateway config)
     Assets { name: Option<String> },
     /// [osbx] Agent shims: run `claude`/`codex` from other tools (T3 Code, editors) in a sandbox
@@ -303,6 +308,25 @@ pub enum Cmd {
     /// Git transport for `--clone` sandbox remotes (used by git, not people)
     #[command(hide = true)]
     GitTransport { sandbox: String, service: String, path: String },
+}
+
+#[derive(Subcommand)]
+pub enum ProxyCmd {
+    /// Serve model requests through a fresh Tailcat address
+    Serve {
+        /// Use an ephemeral Tailcat tunnel
+        #[arg(long, required = true)]
+        tailcat: bool,
+        /// Use stock CLIProxyAPI on this loopback port instead of the T3 router on 3774
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        direct_port: Option<u16>,
+    },
+    /// Handle one request on stdin/stdout for Tailcat's exec service
+    #[command(hide = true)]
+    Request {
+        #[arg(long)]
+        direct_port: Option<u16>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -501,6 +525,9 @@ pub struct RunArgs {
     /// Start the sandbox and print its name without opening an agent session
     #[arg(short = 'd', long)]
     pub detach: bool,
+    /// [osbx] Connect T3 to a trusted CLIProxyAPI server (Tailcat address on stdin)
+    #[arg(long, conflicts_with = "detach")]
+    pub tailcat: bool,
     /// Remove the sandbox after the agent session exits
     #[arg(long)]
     pub rm: bool,

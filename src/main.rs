@@ -10,6 +10,7 @@ mod context;
 mod envfile;
 mod gateway;
 mod gpu;
+mod http;
 mod kitrun;
 mod kits;
 mod mcp;
@@ -20,6 +21,7 @@ mod openshell;
 mod out;
 mod plan;
 mod ports;
+mod proxy;
 mod sandbox;
 mod secrets;
 mod settings;
@@ -81,6 +83,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Volume(_) => Err(cloud_only("sbx volume")),
         Cmd::Kit { cmd } => commands::kit_cmd(&ctx, cmd),
         Cmd::Env { cmd } => commands::env_cmd(&ctx, cmd),
+        Cmd::Proxy { cmd } => proxy::command(cmd, ctx.os.dry_run),
 
         Cmd::Completion { shell } => {
             let mut c = Cli::command();

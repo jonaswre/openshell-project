@@ -52,6 +52,28 @@ fn free_port(addr: &str) -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
+/// Keep T3's printed pairing URL valid even when another server (often
+/// the host's own T3 instance) already occupies its usual port.
+pub fn t3_port(env: &mut Vec<(String, String)>, specs: &mut Vec<PortSpec>) -> Result<()> {
+    let configured = env.iter().find(|(k, _)| k == "T3CODE_PORT");
+    let mut port = match configured {
+        Some((_, value)) => value.parse::<u16>().ok().filter(|p| *p != 0).context("invalid T3CODE_PORT")?,
+        None => 3773,
+    };
+    if specs.iter().any(|p| p.sandbox_port == port) {
+        return Ok(());
+    }
+    let addr = "127.0.0.1";
+    if configured.is_none() && (specs.iter().any(|p| p.host_port == Some(port)) || std::net::TcpListener::bind((addr, port)).is_err()) {
+        port = free_port(addr)?;
+    }
+    if configured.is_none() {
+        env.push(("T3CODE_PORT".into(), port.to_string()));
+    }
+    specs.push(PortSpec { host_ip: Some(addr.into()), host_port: Some(port), sandbox_port: port, proto: None });
+    Ok(())
+}
+
 fn bracket(addr: &str) -> String {
     if addr.contains(':') { format!("[{addr}]") } else { addr.to_string() }
 }
@@ -183,4 +205,31 @@ pub fn reactivate(os: &Openshell, rec: &mut Record) {
 
 pub fn display(p: &Port) -> String {
     format!("{}:{}->{}/{}", bracket(&p.host_ip), p.host_port, p.sandbox_port, p.proto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::port_spec;
+
+    #[test]
+    fn t3_uses_the_same_free_loopback_port_on_both_sides() {
+        let mut env = vec![];
+        let mut specs = vec![port_spec("3773:8000").unwrap()];
+        t3_port(&mut env, &mut specs).unwrap();
+        let port = specs[1].sandbox_port;
+        assert_ne!(port, 3773);
+        assert_eq!(env, [("T3CODE_PORT".into(), port.to_string())]);
+        assert_eq!(specs[1], port_spec(&format!("127.0.0.1:{port}:{port}")).unwrap());
+    }
+
+    #[test]
+    fn t3_respects_explicit_mapping_and_port() {
+        let mut env = vec![("T3CODE_PORT".into(), "4773".into())];
+        let mut specs = vec![port_spec("5773:4773").unwrap()];
+        t3_port(&mut env, &mut specs).unwrap();
+        assert_eq!(specs, [port_spec("5773:4773").unwrap()]);
+        env[0].1 = "0".into();
+        assert!(t3_port(&mut env, &mut specs).is_err());
+    }
 }

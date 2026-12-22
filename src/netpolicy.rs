@@ -270,7 +270,7 @@ pub const BALANCED: &[&str] = &[
     "api.openai.com", "auth.openai.com", "openai.com", "chatgpt.com", "*.chatgpt.com", "*.oaistatic.com",
     "generativelanguage.googleapis.com", "oauth2.googleapis.com", "aiplatform.googleapis.com",
     "*.aiplatform.googleapis.com", "vertexai.googleapis.com", "cloudcode-pa.googleapis.com",
-    "accounts.google.com", "play.googleapis.com",
+    "accounts.google.com", "play.googleapis.com", "daily-cloudcode-pa.googleapis.com",
     "api.githubcopilot.com", "*.githubcopilot.com", "copilot.github.com", "copilot-proxy.githubusercontent.com",
     "api.mistral.ai", "api.groq.com", "api.x.ai", "openrouter.ai", "api.studio.nebius.com",
     "api.tokenfactory.nebius.com", "integrate.api.nvidia.com",

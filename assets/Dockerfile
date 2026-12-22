@@ -173,6 +173,17 @@ RUN set -u; mkdir -p /opt/agents; \
     agent devin devin "curl -fsSL '$DEVIN_INSTALL_URL' -o /tmp/devin-install.sh && bash /tmp/devin-install.sh </dev/null; true"; \
     chmod -R a+rX /opt/agents; rm -f /tmp/*.log
 
+# Antigravity and the self-contained T3 Code server. Both installers verify
+# the release archive for the current architecture. Keep the T3 runtime in
+# /opt and let the server use the workload user's home for its state.
+ARG T3_VERSION=0.1.17
+RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/install-agy.sh \
+ && bash /tmp/install-agy.sh --dir /usr/local/bin \
+ && curl -fsSL https://t3.codes/install.sh -o /tmp/install-t3.sh \
+ && T3CODE_VERSION="${T3_VERSION}" T3CODE_HOME=/opt/t3 T3CODE_INSTALL_BIN_DIR=/usr/local/bin sh /tmp/install-t3.sh \
+ && chmod -R a+rX /opt/t3 \
+ && rm -rf /tmp/install-agy.sh /tmp/install-t3.sh /root/.cache/antigravity
+
 # Workload identity. UID/GID default to the invoking host user (osbx passes
 # them) so files written to a bind-mounted workspace keep host ownership.
 RUN set -eux; \
@@ -180,7 +191,8 @@ RUN set -eux; \
     if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" agent; fi; \
     if getent passwd "${UID}" >/dev/null; then userdel "$(getent passwd "${UID}" | cut -d: -f1)"; fi; \
     useradd -u "${UID}" -g "${GID}" -d /sandbox -M -s /bin/bash agent; \
-    install -d -o "${UID}" -g "${GID}" /sandbox
+    install -d -o "${UID}" -g "${GID}" /sandbox; \
+    install -d -m 0700 -o "${UID}" -g "${GID}" /opt/osbx/home
 
 LABEL org.opencontainers.image.title="osbx-gpu-agent" \
       org.opencontainers.image.description="CUDA agent image for osbx/OpenShell sandboxes"
@@ -193,4 +205,9 @@ ENV HOME=/sandbox \
     CLAUDE_ENV_FILE=/sandbox/.sandbox-persistent.sh
 USER ${UID}:${GID}
 WORKDIR /sandbox
+# T3 enables Claude and Codex by default. osbx seeds the writable sandbox
+# home from this directory on creation, preserving existing user settings.
+RUN umask 077 && mkdir -p /opt/osbx/home/.t3/userdata \
+ && echo '{"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}}' > /opt/osbx/home/.t3/userdata/settings.json
+RUN claude --version && codex --version && agy --version && t3 --version
 CMD ["/bin/bash", "-l"]

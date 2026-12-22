@@ -48,9 +48,10 @@ policy and the gateway configuration are compiled in.
   `--format table|json|yaml` / `--json` / `-q` output and exit codes.
 - **GPU passthrough:** NVIDIA GPUs through CDI, chosen with Docker's
   `--gpus` syntax. Every sandbox gets all GPUs by default.
-- **Ready-made agents:** `claude`, `codex`, `copilot`, `cursor`, `devin`,
+- **Ready-made agents:** `claude`, `codex`, `antigravity`, `copilot`, `cursor`, `devin`,
   `docker-agent`, `droid`, `gemini`, `kiro`, `opencode` and a plain `shell`,
-  all in one CUDA image.
+  all in one CUDA image. Run [T3 Code inside the sandbox](#t3-code-inside-the-sandbox)
+  to manage Claude Code, Codex and Antigravity from one browser window.
 - **Isolation:** non-root workloads, Landlock, seccomp, no Linux
   capabilities, and an egress proxy that blocks all traffic by default.
 - **Secrets never enter the sandbox:** the agent sees a placeholder; the
@@ -222,6 +223,74 @@ osbx stop claude-app && osbx rm claude-app
 
 A sandbox started without `-d` stops when its last session ends.
 After `osbx setup ssh`, `ssh <sandbox>.sbx` works.
+
+### T3 Code inside the sandbox
+
+With the updated osbx CLI, rebuild an older image once and start a new
+sandbox in your project directory.
+
+```sh
+osbx image build
+osbx run --name dev t3 .
+```
+
+Open the URL T3 prints in the terminal. The server registers the current
+workspace and enables Claude Code, Codex and Antigravity. Sign in under
+**Settings → Providers**. All three agents share the sandbox's files, GPUs
+and network policy. Use `osbx stop dev` from another terminal to stop the
+server and sandbox. Run `osbx run --name dev` to resume with saved sessions.
+
+osbx forwards the server to `127.0.0.1:3773` through SSH and picks a free
+port if 3773 is busy. To choose a port when creating the sandbox, use
+`osbx run -e T3CODE_PORT=4773 t3 .`.
+
+To run Antigravity directly, use `osbx run antigravity`. Its command inside
+the image is `agy`. If an older saved network policy blocks Antigravity,
+allow its API for the sandbox with
+`osbx policy allow network --sandbox dev daily-cloudcode-pa.googleapis.com`.
+
+#### Use a trusted CLIProxyAPI server from a temporary GPU host
+
+Install osbx and [Tailcat 0.8 or newer](https://github.com/tailscale/tailcat/releases)
+on both machines. Only the GPU host needs OpenShell, Docker and the CUDA
+image. Tailcat creates a temporary point-to-point tunnel without a Tailscale
+account. Your provider logins and CLIProxyAPI client key stay on the trusted
+server.
+
+On the **trusted server**, the default command connects to the T3 CLIProxyAPI
+router at `127.0.0.1:3774` with its `/claude`, `/codex` and `/antigravity`
+routes. It recognizes the existing T3 router credential. For a standalone
+CLIProxyAPI service, use `osbx proxy serve --tailcat --direct-port 8317`
+with its local port.
+
+```sh
+python3 setup.py          # reuse the router key or securely enter a client key
+python3 setup.py --check  # read-only validation
+osbx proxy serve --tailcat
+```
+
+Keep the server terminal open. Anyone holding the printed `tc…` address
+can use the model endpoints while it runs. Stop it with Ctrl+C to revoke
+the address. Each start generates a new one. The proxy accepts model
+discovery and inference routes and rejects management requests.
+
+On the **GPU host**, run these commands from your project with the gateway
+running and the updated image built.
+
+```sh
+osbx run t3 --tailcat
+```
+
+Paste the address at the hidden prompt. Open the local URL printed by T3.
+osbx also accepts the address over stdin. It passes the address to the local
+Tailcat process as a command argument, so other users who can inspect its
+process arguments can see it. The sandbox receives a local endpoint and
+placeholder values. All three agents use the tunnel automatically.
+
+The forward runs with the session. Use `--tailcat` again when resuming.
+T3 keeps the tunnel's settings and history in `/sandbox/.t3-tailcat`,
+separate from ordinary T3 sessions. On a live USB, that history lasts as
+long as the sandbox storage does.
 
 ### Developer tools (mise)
 

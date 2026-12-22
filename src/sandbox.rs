@@ -162,7 +162,10 @@ fn fs_extra(rec: &Record) -> FsExtra {
 
 /// Render the sandbox's effective OpenShell policy to a file.
 pub fn policy_file(rec: &Record) -> Result<(PathBuf, Vec<String>)> {
-    let store = Store::load()?;
+    let mut store = Store::load()?;
+    for port in state::tailcat_ports(&rec.name) {
+        store.add(Decision::Allow, &[format!("host.openshell.internal:{port}")], Some(&rec.name), &["tcp".into()], None, "tailcat")?;
+    }
     let rules = store.effective(Some(&rec.name));
     let (yaml, notes) = netpolicy::render_policy(assets::POLICY, &rules, &fs_extra(rec), &secrets::credential_hosts())?;
     let path = assets::materialize(&state::state_dir().join("policies"), &format!("{}.yaml", rec.id), &yaml)?;
@@ -396,7 +399,10 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
     }
     let cpus = spec::cpus(&o.cpus)?.or(kp.cpus.clone());
     let memory = o.memory.as_deref().map(spec::memory).transpose()?.or(kp.memory.clone());
-    let port_specs: Vec<spec::PortSpec> = o.publish.iter().map(|p| spec::port_spec(p)).collect::<Result<_>>()?;
+    let mut port_specs: Vec<spec::PortSpec> = o.publish.iter().map(|p| spec::port_spec(p)).collect::<Result<_>>()?;
+    if req.agent.name == "t3" && kit.launch.is_none() {
+        ports::t3_port(&mut env, &mut port_specs)?;
+    }
     for p in &port_specs {
         if p.effective_proto().is_udp() {
             bail!("-p {}: OpenShell sandboxes can only publish TCP ports", p.sandbox_port);
@@ -819,6 +825,9 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
         None => {
             let first = pos.first().context("no agent given (e.g. `osbx run claude`), and no --name of an existing sandbox")?;
             let sel = select(ctx, first, o)?;
+            if a.tailcat && sel.agent.name != "t3" {
+                bail!("--tailcat requires the t3 agent");
+            }
             let paths: Vec<String> = if pos.len() > 1 { pos[1..].to_vec() } else { vec![".".into()] };
             let wss = split_workspaces(&paths)?;
             let primary = std::fs::canonicalize(&wss[0].host).ok();
@@ -843,6 +852,16 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
         }
     };
 
+    if a.tailcat && (rec.agent != "t3" || rec.launch.is_some()) {
+        bail!("--tailcat requires a T3 sandbox");
+    }
+    // Keep an overlapping exec from auto-stopping T3 during startup or
+    // while the user is entering the temporary address.
+    let tailcat_session = if a.tailcat {
+        Some(state::attach(&rec.name).context("recording Tailcat session")?)
+    } else {
+        None
+    };
     ensure_running(ctx, &mut rec)?;
     if a.detach {
         if !rec.detached {
@@ -859,17 +878,19 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
         Some(w) => format!("{}/{w}", rec.workdir.trim_end_matches('/')),
         None => rec.workdir.clone(),
     };
-    let argv = launch_argv(&rec, !a.no_yolo, &a.agent_args);
-    let code = {
+    let code = if let Some(session) = tailcat_session {
+        crate::proxy::run(ctx, &rec, session, &workdir, &env, &a.agent_args)
+    } else {
+        let argv = launch_argv(&rec, !a.no_yolo, &a.agent_args);
         let _session = state::attach(&rec.name);
-        ctx.os.run(&plan::exec_args(&rec.id, &workdir, Tty::Auto, &env, &argv))?
+        ctx.os.run(&plan::exec_args(&rec.id, &workdir, Tty::Auto, &env, &argv))
     };
-    if a.rm {
+    if a.rm && code.is_ok() {
         rm_one(ctx, &mut rec)?;
     } else {
         auto_stop(ctx, &mut rec);
     }
-    Ok(code)
+    code
 }
 
 /// The agent command for a session: a kit workload's launch contract, or
@@ -880,9 +901,9 @@ pub fn launch_argv(rec: &Record, yolo: bool, extra: &[String]) -> Vec<String> {
         Some(l) => l.argv(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), extra),
         None => {
             let argv = agents::find(&rec.agent).unwrap_or_else(|| agents::find("shell").unwrap()).argv(yolo, extra);
-            if rec.agent == "codex" {
+            if matches!(rec.agent.as_str(), "codex" | "t3") {
                 // A stored ChatGPT sign-in reaches Codex as placeholder
-                // handles; write its auth.json from them before launch.
+                // handles, including when T3 launches Codex as a child.
                 let mut v = vec!["sh".to_string(), "-c".into(), crate::oauth::CODEX_AUTH_PREFIX.into(), "sh".into(), crate::oauth::placeholder_id_token()];
                 v.extend(argv);
                 v
