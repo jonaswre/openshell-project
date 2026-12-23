@@ -50,6 +50,9 @@ case "$1 $2" in
       *" -- sh -s -- /sandbox/"*)
         cat > "$ROOT/install-skills.sh"
         exit 0 ;;
+      *'"probe":true'*)
+        if [ -f "$ROOT/t3-running" ]; then echo running; else echo free; fi
+        exit 0 ;;
       *"/usr/bin/node -e "*)
         echo 'OSBX_T3_READY http://127.0.0.1:3773/pair#test'
         exit 0 ;;
@@ -261,6 +264,12 @@ exec sleep 30
     std::fs::write(path, record.to_string()).unwrap();
     std::fs::write(e.ws().join("sbxenv.yaml"), "schemaVersion: \"1\"\nagent: t3\nname: dev\nworkspace: .\n").unwrap();
     let args = ["env", "run", "-d", "--tailcat"];
+    std::fs::write(e.root.join("t3-running"), "").unwrap();
+    let conflict = e.osbx(&args);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("osbx stop dev"));
+    assert!(!e.log().iter().any(|entry| entry.starts_with("sandbox stop")));
+    std::fs::remove_file(e.root.join("t3-running")).unwrap();
     let mut child = e.cmd(&args)
         .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();

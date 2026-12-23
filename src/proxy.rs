@@ -160,6 +160,10 @@ pub struct T3Launch<'a> {
     pub tailcat: bool,
 }
 
+fn launcher(options: serde_json::Value) -> Vec<String> {
+    vec!["/usr/bin/node".into(), "-e".into(), include_str!("../assets/tailcat.cjs").into(), options.to_string()]
+}
+
 pub fn run(
     ctx: &sandbox::Ctx,
     rec: &state::Record,
@@ -184,6 +188,21 @@ pub fn run(
         if !state::tailcat_ports(&rec.name).is_empty() {
             bail!("a Tailcat session is already running in {}", rec.name);
         }
+        // A running T3 cannot adopt a new relay or credential profile.
+        // Check before consuming a temporary address or changing policy.
+        let probe = launcher(serde_json::json!({"probe": true}));
+        let check = ctx.os.capture(&plan::exec_args(&rec.id, workdir, plan::Tty::Off, env, &probe))?;
+        if !check.status.success() {
+            bail!("checking T3 in {}: {}", rec.name, String::from_utf8_lossy(&check.stderr).trim());
+        }
+        match String::from_utf8_lossy(&check.stdout).trim() {
+            "free" => {}
+            "running" => bail!(
+                "T3 is already running in {}. To switch to Tailcat, save active work, run `osbx stop {}` and retry. Stopping ends all sandbox processes and keeps files.",
+                rec.name, rec.name
+            ),
+            _ => bail!("could not determine whether T3 is running in {}", rec.name),
+        }
         let (forward, port) = forward(ctx.no_input, detach)?;
         session.set_tailcat_port(&rec.name, port)?;
         new_tunnel = Some((forward, port));
@@ -195,7 +214,7 @@ pub fn run(
         let server_port = rec.env.iter().find(|(k, _)| k == "T3CODE_PORT").and_then(|(_, v)| v.parse().ok()).unwrap_or(3773);
         options["baseUrl"] = ports::local_url(rec, server_port)?.into();
     }
-    let mut argv = vec!["/usr/bin/node".into(), "-e".into(), include_str!("../assets/tailcat.cjs").into(), options.to_string()];
+    let mut argv = launcher(options);
     if tailcat {
         argv.extend(agents::find("t3").unwrap().argv(false, args));
     } else {

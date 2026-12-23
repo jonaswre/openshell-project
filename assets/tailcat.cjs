@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const { setTimeout: delay } = require("node:timers/promises");
 
-const { port, detached, resume, baseUrl, direct } = JSON.parse(process.argv[1]);
+const { port, detached, resume, baseUrl, direct, probe } = JSON.parse(process.argv[1]);
 const [binary, ...args] = process.argv.slice(2);
 const profile = "/sandbox/.t3-tailcat";
 const settings = profile + "/userdata/settings.json";
@@ -111,23 +111,37 @@ exec /usr/local/bin/agy "$@"
     write(settings, JSON.stringify(data, null, 2) + "\n");
 }
 
-async function listening() {
-    // T3 binds its port before finishing database migrations. Wait for the
-    // same discovery response the client needs before issuing a pairing link.
-    for (let attempt = 0; attempt < 60; attempt++) {
-        const response = await fetch(origin + "/.well-known/t3/environment", {
-            redirect: "error", signal: AbortSignal.timeout(2000),
-        }).catch(error => {
-            if (error.cause?.code === "ECONNREFUSED") return null;
-            throw error;
-        });
-        if (!response) return false;
-        const info = await response.json().catch(() => null);
-        if (response.ok && info?.environmentId && info.serverVersion) return true;
-        if (response.status !== 503) throw new Error("Expected a T3 environment on " + origin);
+// T3 can bind before it finishes migrations or answers discovery requests.
+// Only a refused connection *before* launch means we should start a server.
+async function waitForT3(starting) {
+    const deadline = performance.now() + 90000;
+    let lastStatus;
+    while (performance.now() < deadline) {
+        const signal = AbortSignal.timeout(10000);
+        try {
+            const response = await fetch(origin + "/.well-known/t3/environment", { redirect: "error", signal });
+            if (response.status === 503) {
+                await response.body?.cancel();
+                lastStatus = "HTTP 503";
+            } else {
+                const info = await response.json();
+                if (response.ok && info?.environmentId && info.serverVersion) return true;
+                throw new Error("Expected a T3 environment on " + origin);
+            }
+        } catch (error) {
+            const code = error.cause?.code;
+            if (!starting && code === "ECONNREFUSED") return false;
+            if (signal.aborted || error.name === "TimeoutError") {
+                lastStatus = "discovery request timed out";
+            } else if (["ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET"].includes(code)) {
+                lastStatus = code;
+            } else {
+                throw error;
+            }
+        }
         await delay(1000);
     }
-    throw new Error("T3 is still starting on " + origin);
+    throw new Error("T3 discovery on " + origin + " did not become ready in 90 seconds (" + lastStatus + ")");
 }
 
 function reportReady() {
@@ -168,8 +182,12 @@ async function refreshAntigravity() {
 }
 
 async function start() {
+    if (probe) {
+        console.log(await waitForT3(false) ? "running" : "free");
+        return;
+    }
     if (!direct) process.env.T3CODE_HOME = profile;
-    if (await listening()) {
+    if (await waitForT3(false)) {
         if (!resume) throw new Error("T3 already has a listener on " + origin);
         reportReady();
         return;
@@ -183,31 +201,16 @@ async function start() {
         process.on(signal, () => server.kill(signal));
     }
     if (direct && !detached) return;
-    for (let attempt = 0; attempt < 30; attempt++) {
-        if (await listening()) {
-            if (detached) {
-                try {
-                    reportReady();
-                } catch (error) {
-                    server.kill();
-                    throw error;
-                }
-            }
-            if (direct) return;
-            refreshAntigravity().catch(() => {
-                if (!detached) console.error("osbx: refresh Antigravity models in T3 provider settings");
-            });
-            return;
-        }
-        await delay(1000);
-    }
-    if (detached) {
-        server.kill();
-        throw new Error("T3 did not respond on " + origin);
+    await waitForT3(true);
+    if (detached) reportReady();
+    if (!direct) {
+        refreshAntigravity().catch(() => {
+            if (!detached) console.error("osbx: refresh Antigravity models in T3 provider settings");
+        });
     }
 }
 
 start().catch(error => {
-    console.error(direct ? "osbx: T3 startup failed." : "osbx: Tailcat setup failed. Check the trusted server and address.", error.message);
+    console.error(direct || probe ? "osbx: T3 startup failed." : "osbx: T3 with Tailcat failed.", error.message);
     process.exit(1);
 });
