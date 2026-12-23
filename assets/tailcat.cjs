@@ -35,20 +35,50 @@ async function localGateway() {
     return "http://127.0.0.1:" + relay.address().port;
 }
 
+const antigravityExcluded = /(^tab_|[-_]image\b|nano[-_]banana|orchestrator)/i;
+
+function filterModels(route, entries) {
+    const seen = new Set();
+    const selected = [];
+    for (const entry of entries || []) {
+        const id = typeof entry?.id === "string" ? entry.id : "";
+        if (!id || seen.has(id)) continue;
+        const owner = typeof entry?.owned_by === "string" ? entry.owned_by.toLowerCase() : "";
+        let keep = false;
+        if (route === "claude") {
+            keep = owner === "anthropic" || (!owner && id.startsWith("claude-"));
+        } else if (route === "codex") {
+            keep = id.startsWith("gpt-") && !id.startsWith("gpt-image") && !id.includes("/") && (owner === "openai" || !owner);
+        } else if (route === "antigravity") {
+            keep = !antigravityExcluded.test(id) && (owner === "antigravity" || (!owner && id.startsWith("gemini-")));
+        }
+        if (keep) {
+            seen.add(id);
+            selected.push(id);
+        }
+    }
+    return selected;
+}
+
 async function configure(base) {
     const data = fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, "utf8")) : {};
     const instances = data.providerInstances ??= {};
-    async function provider(driver, route, config, environment = {}) {
+    async function provider(driver, route, config, environment = {}, setCustomModels = true) {
         const response = await fetch(base + "/" + route + "/v1/models", {
             redirect: "error", signal: AbortSignal.timeout(20000),
         });
         if (!response.ok) throw new Error(route + " catalog returned HTTP " + response.status);
-        const models = (await response.json()).data.map(model => model.id);
+        const models = filterModels(route, (await response.json()).data);
         console.error("osbx: " + route + " through Tailcat (" + models.length + " models)");
         const instance = instances[driver] ??= {};
         instance.driver = driver;
         instance.enabled = true;
-        instance.config = { ...instance.config, ...config, customModels: models };
+        instance.config = { ...instance.config, ...config };
+        if (setCustomModels) {
+            instance.config.customModels = models;
+        } else {
+            delete instance.config.customModels;
+        }
         instance.environment = (instance.environment || []).filter(entry => !Object.hasOwn(environment, entry.name));
         for (const [name, value] of Object.entries(environment)) {
             instance.environment.push({ name, value, sensitive: false });
@@ -68,11 +98,14 @@ async function configure(base) {
         }, { OSBX_PROXY_KEY: placeholder }),
         provider("antigravity", "antigravity", {
             binaryPath: profile + "/agy", authMethod: "gemini-api-key", apiKey: placeholder,
-        }),
+        }, {}, false),
     ]);
 
     for (const directory of ["userdata", "claude", "codex-home"]) {
         fs.mkdirSync(profile + "/" + directory, { recursive: true, mode: 0o700 });
+    }
+    for (const driver of ["claudeAgent", "codex", "antigravity"]) {
+        fs.rmSync(profile + "/userdata/caches/" + driver + ".json", { force: true });
     }
     // These providers use isolated credential homes. Share only instructions
     // and skills with their ordinary sandbox profiles.
@@ -100,6 +133,7 @@ exec /usr/bin/codex -c 'model_provider="cliproxy"' \\
   -c 'model_providers.cliproxy.supports_websockets=false' "$@"
 `, 0o700);
     write(profile + "/agy", `#!/bin/sh
+unset AGY_LLM_GATEWAY_MODELS
 export AGY_LLM_GATEWAY_URL=${base}/antigravity
 export GOOGLE_GEMINI_BASE_URL=$AGY_LLM_GATEWAY_URL
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai

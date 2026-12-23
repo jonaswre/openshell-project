@@ -332,8 +332,15 @@ fn proxy_request_streams_small_sse_chunks_immediately_and_sets_connection_close(
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
-        let mut req = [0u8; 4096];
-        let _ = sock.read(&mut req).unwrap();
+        let mut req = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while !req.windows(b"gpt-6.2-sol".len()).any(|w| w == b"gpt-6.2-sol") {
+            let n = sock.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&tmp[..n]);
+        }
         sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n").unwrap();
         sock.flush().unwrap();
         let _ = release_rx.recv_timeout(Duration::from_secs(5));
@@ -345,7 +352,13 @@ fn proxy_request_streams_small_sse_chunks_immediately_and_sets_connection_close(
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(b"POST /codex/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let body = r#"{"model":"gpt-6.2-sol"}"#;
+        write!(
+            stdin,
+            "POST /codex/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
         stdin.flush().unwrap();
     }
 

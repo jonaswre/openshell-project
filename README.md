@@ -272,8 +272,10 @@ osbx proxy serve --tailcat -d
 Copy the printed `tc…` address. Anyone holding it can use the model
 endpoints until you run `osbx proxy stop` on the trusted server. The
 detached server prints the address once. Each start generates a new one.
-The proxy accepts model discovery and inference routes and rejects
-management requests.
+The proxy accepts model discovery and inference routes, filters each
+harness (`/claude`, `/codex`, `/antigravity`) to its native provider
+models, enforces per-harness model guards, and rejects management
+requests.
 
 On the **GPU host**, run these commands from your project with the gateway
 running and the updated image built.
