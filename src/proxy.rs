@@ -211,8 +211,7 @@ pub fn run(
     let resume = new_tunnel.is_none();
     let mut options = serde_json::json!({"port": port, "detached": detach, "resume": resume, "direct": !tailcat});
     if detach || resume {
-        let server_port = rec.env.iter().find(|(k, _)| k == "T3CODE_PORT").and_then(|(_, v)| v.parse().ok()).unwrap_or(3773);
-        options["baseUrl"] = ports::local_url(rec, server_port)?.into();
+        options["baseUrl"] = ports::local_url(rec, rec.t3_port())?.into();
     }
     let mut argv = launcher(options);
     if tailcat {
@@ -233,6 +232,9 @@ pub fn run(
                 forward.persist(&dir, *port)?;
             }
             eprintln!("T3 Code: {url}");
+            for link in ports::network_links(rec, rec.t3_port(), &url) {
+                eprintln!("From another device (unencrypted HTTP): {link}");
+            }
             Ok(0)
         } else {
             ctx.os.run(&plan::exec_args(&rec.id, workdir, plan::Tty::Auto, env, &argv))

@@ -481,7 +481,16 @@ to launch T3 from the project directory.
 osbx env run -d                   # start T3 in the background
 osbx env run --tailcat            # use the trusted CLIProxyAPI server
 osbx env run -d --tailcat         # run T3 and its tunnel in the background
+osbx env run -d --expose          # also open T3 to your local network
 ```
+
+`--expose` adds a forward on the host's LAN address and prints a second
+pairing link for other devices. Use `--expose=IP` to pick an address, e.g.
+`--expose=$(tailscale ip -4)` for your tailnet only. The connection is
+unencrypted HTTP, and anyone who pairs can run agents and terminals in the
+sandbox, so use it on networks you trust. The host firewall must allow the
+port. The forward returns after a stop and start until you remove it with
+`osbx port unpublish NAME IP:HOST_PORT:SANDBOX_PORT`.
 
 With `-d`, osbx waits for T3's discovery endpoint, prints the local pairing
 link on stderr and the sandbox name on stdout. Repeat the same command to

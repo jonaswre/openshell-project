@@ -1754,13 +1754,17 @@ pub fn env_cmd(ctx: &Ctx, cmd: EnvCmd) -> Result<i32> {
             }
             Ok(0)
         }
-        EnvCmd::Run { paths, common, clone, detach, tailcat, force, skip_host_commands, args } => {
+        EnvCmd::Run { paths, common, clone, detach, tailcat, expose, force, skip_host_commands, args } => {
             let env = env_load(&paths, &common)?;
             let f = &env.file;
             let builtin_t3 = env.agent() == "t3" && f.entrypoint.is_none();
             if tailcat && !builtin_t3 {
                 bail!("--tailcat requires agent: t3 with the built-in entrypoint");
             }
+            if expose.is_some() && !builtin_t3 {
+                bail!("--expose requires agent: t3 with the built-in entrypoint");
+            }
+            let expose = expose.map(crate::ports::expose_addr).transpose()?;
             let name = env.name(common.name.as_deref());
             let (mut rec, created) = env_apply(ctx, &env, &common, &name, clone, force, skip_host_commands, detach && !builtin_t3)?;
             if !created {
@@ -1775,12 +1779,20 @@ pub fn env_cmd(ctx: &Ctx, cmd: EnvCmd) -> Result<i32> {
             if tailcat && !run_t3 {
                 bail!("--tailcat requires a T3 sandbox");
             }
+            if expose.is_some() && !run_t3 {
+                bail!("--expose requires a T3 sandbox");
+            }
             let session = state::attach(&rec.name);
             sandbox::ensure_running(ctx, &mut rec)?;
             if run_t3 {
                 let session = session.context("recording T3 session")?;
                 if rec.ports.iter().any(|p| !crate::ports::is_active(p)) && !ctx.os.dry_run {
                     crate::ports::reactivate(&ctx.os, &mut rec);
+                    state::save(&rec)?;
+                }
+                if let Some(addr) = expose.filter(|_| !ctx.os.dry_run) {
+                    let port = rec.t3_port();
+                    crate::ports::expose(&ctx.os, &mut rec, addr, port)?;
                     state::save(&rec)?;
                 }
                 let launch = crate::proxy::T3Launch {

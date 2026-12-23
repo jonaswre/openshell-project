@@ -234,7 +234,21 @@ fn env_run_detached_starts_t3_and_keeps_a_reused_sandbox_running() {
     let log = e.log().join("\n");
     assert!(log.contains("http://127.0.0.1:4773") && log.contains("t3 --no-browser"));
     assert!(!log.contains("sandbox create"));
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()["detached"], true);
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["detached"], true);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("From another device"));
+
+    // An address that is already forwarded is reused and gets its own link.
+    let mut lan = record["ports"][0].clone();
+    lan["host_ip"] = "192.0.2.7".into();
+    record["ports"].as_array_mut().unwrap().push(lan);
+    std::fs::write(&path, record.to_string()).unwrap();
+    let output = e.osbx(&["env", "run", "-d", "--expose=192.0.2.7"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("From another device (unencrypted HTTP): http://192.0.2.7:4773/pair#test"), "{stderr}");
+    assert!(!e.osbx(&["env", "run", "--expose"]).status.success()); // needs -d
+    assert!(!e.osbx(&["env", "run", "-d", "--expose=0.0.0.0"]).status.success());
     ssh.wait().unwrap();
 }
 

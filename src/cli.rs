@@ -683,6 +683,9 @@ pub enum EnvCmd {
         /// Connect T3 to a trusted CLIProxyAPI server (Tailcat address on stdin)
         #[arg(long)]
         tailcat: bool,
+        /// With -d, also serve T3 over plain HTTP on this host's LAN address, or on IP
+        #[arg(long, value_name = "IP", num_args = 0..=1, require_equals = true, requires = "detach")]
+        expose: Option<Option<std::net::IpAddr>>,
         #[arg(short, long)]
         force: bool,
         #[arg(long)]

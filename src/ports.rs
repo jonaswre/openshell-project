@@ -10,6 +10,7 @@ use crate::openshell::{Openshell, s};
 use crate::spec::PortSpec;
 use crate::state::{self, Port, Record};
 use anyhow::{Context, Result, bail};
+use std::net::{IpAddr, UdpSocket};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -87,6 +88,61 @@ pub fn local_url(rec: &Record, sandbox_port: u16) -> Result<String> {
         ip => ip,
     };
     Ok(format!("http://{}:{}", bracket(host), binding.host_port))
+}
+
+/// The address for `--expose[=IP]`. Without an IP, use the one this host's
+/// default route uses, unless that would put T3 on the public internet.
+pub fn expose_addr(requested: Option<IpAddr>) -> Result<IpAddr> {
+    if let Some(ip) = requested {
+        if ip.is_unspecified() || ip.is_loopback() {
+            bail!("--expose needs a specific address other devices can reach, not {ip}");
+        }
+        return Ok(ip);
+    }
+    // Connecting a UDP socket picks a route without sending a packet.
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    let ip = socket
+        .connect("192.0.2.1:9")
+        .and_then(|()| socket.local_addr())
+        .context("finding this host's LAN address; pass --expose=IP")?
+        .ip();
+    if !is_private(ip) {
+        bail!("this host's address {ip} is not a private LAN address; pass --expose=IP to choose one explicitly");
+    }
+    Ok(ip)
+}
+
+/// RFC 1918, or the shared range Tailscale assigns from.
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Forward `addr` to a port that is already published on loopback, using
+/// the same host port. Repeating it keeps the running forward.
+pub fn expose(os: &Openshell, rec: &mut Record, addr: IpAddr, sandbox_port: u16) -> Result<()> {
+    let host_ip = addr.to_string();
+    let mut active = rec.ports.iter().filter(|p| p.sandbox_port == sandbox_port && is_active(p));
+    if active.clone().any(|p| p.host_ip == host_ip) {
+        return Ok(());
+    }
+    let host_port = active.next().map_or(sandbox_port, |p| p.host_port);
+    let spec = PortSpec { host_ip: Some(host_ip), host_port: Some(host_port), sandbox_port, proto: None };
+    publish(os, rec, &spec).map(|_| ())
+}
+
+/// `url` rewritten for each active forward other devices can reach.
+pub fn network_links(rec: &Record, sandbox_port: u16, url: &str) -> Vec<String> {
+    let Some((_, rest)) = url.split_once("://") else { return vec![] };
+    let path = rest.find('/').map_or("", |i| &rest[i..]);
+    rec.ports
+        .iter()
+        .filter(|p| p.sandbox_port == sandbox_port && is_active(p))
+        .filter(|p| p.host_ip.parse::<IpAddr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified()))
+        .map(|p| format!("http://{}:{}{path}", bracket(&p.host_ip), p.host_port))
+        .collect()
 }
 
 fn spawn(os: &Openshell, id: &str, addr: &str, host_port: u16, sandbox_port: u16) -> Result<u32> {
@@ -232,6 +288,17 @@ mod tests {
         assert_ne!(port, 3773);
         assert_eq!(env, [("T3CODE_PORT".into(), port.to_string())]);
         assert_eq!(specs[1], port_spec(&format!("127.0.0.1:{port}:{port}")).unwrap());
+    }
+
+    #[test]
+    fn expose_accepts_only_reachable_addresses() {
+        for bad in ["0.0.0.0", "127.0.0.1", "::", "::1"] {
+            assert!(expose_addr(Some(bad.parse().unwrap())).is_err(), "{bad}");
+        }
+        assert!(expose_addr(Some("192.168.1.5".parse().unwrap())).is_ok());
+        for (ip, private) in [("192.168.1.5", true), ("100.79.55.67", true), ("100.128.0.1", false), ("8.8.8.8", false)] {
+            assert_eq!(is_private(ip.parse().unwrap()), private, "{ip}");
+        }
     }
 
     #[test]

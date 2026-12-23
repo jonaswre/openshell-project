@@ -82,6 +82,8 @@ For `agent: t3` in `sbxenv.yaml`, use `osbx env run -d` to start the server
 in the background. Add `--tailcat` to use the trusted CLIProxyAPI server.
 The user enters the temporary Tailcat address at the host prompt. Keep
 the address and pairing link private. Repeat the command to reconnect.
+Add `--expose` to `-d` only when the user asks to reach T3 from another
+device. It opens T3 on the host's LAN address over plain HTTP.
 Use `osbx port ls SANDBOX` to find the host port. Check
 `/.well-known/t3/environment` on that port for HTTP 200 to verify T3 is ready.
 

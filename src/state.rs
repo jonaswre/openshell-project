@@ -190,6 +190,10 @@ impl Record {
     pub fn primary_host(&self) -> Option<PathBuf> {
         self.primary().map(|w| w.host.clone()).or_else(|| self.workspace.clone())
     }
+    /// The port T3 listens on inside the sandbox.
+    pub fn t3_port(&self) -> u16 {
+        self.env.iter().find(|(k, _)| k == "T3CODE_PORT").and_then(|(_, v)| v.parse().ok()).unwrap_or(3773)
+    }
     fn fix_legacy(mut self) -> Record {
         if self.id.is_empty() {
             self.id = self.name.clone();
