@@ -32,6 +32,15 @@ case "$1 $2" in
     for f in "$ROOT"/sb/*; do [ -f "$f" ] || continue
       printf '%s{"name":"%s","phase":"%s","labels":{"osbx.managed":"true"}}' "$sep" "$(basename "$f")" "$(cat "$f")"; sep=","
     done; printf ']}\n'; exit 0 ;;
+  "sandbox upload")
+    # Like OpenShell: a named directory lands at DEST/<basename>, "." is flat.
+    shift 2; [ "$1" = "--no-git-ignore" ] && shift
+    dest="$ROOT/uploaded$3"
+    if [ -d "$2" ]; then
+      [ "$2" = . ] || dest="$dest/$(basename "$2")"
+      mkdir -p "$dest" && cp -r "$2/." "$dest"
+    fi
+    exit 0 ;;
   "sandbox delete") rm -f "$ROOT/sb/$3"; exit 0 ;;
   "sandbox stop") echo Stopped > "$ROOT/sb/$3"; exit 0 ;;
   "sandbox start") echo Ready > "$ROOT/sb/$3"; exit 0 ;;
@@ -320,9 +329,24 @@ fn create_without_path_has_no_workspace() {
 #[test]
 fn copy_mode_without_bind_mounts() {
     let e = Env::new("copy");
-    e.ok(&["create", "claude", "."]);
-    let up = e.find("sandbox upload");
-    assert_eq!(up, format!("sandbox upload claude-my-proj {} /sandbox/my_proj", p(&e.ws())));
+    std::fs::create_dir(e.ws().join(".git")).unwrap();
+    std::fs::write(e.ws().join(".git/HEAD"), "ref").unwrap();
+    std::fs::write(e.ws().join("main.rs"), "v1").unwrap();
+    let skill = e.root.join("data/osbx/skills/my-skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: my-skill\ndescription: test\n---\n").unwrap();
+    // Run from elsewhere: the upload must not depend on the caller's directory.
+    let path = p(&e.ws());
+    let result = e.cmd(&["create", "claude", &path]).current_dir(&e.root).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let remote = e.root.join("uploaded/sandbox/my_proj");
+    assert!(remote.join(".git/HEAD").is_file());
+    assert_eq!(std::fs::read_to_string(remote.join("main.rs")).unwrap(), "v1");
+    std::fs::write(e.ws().join("main.rs"), "v2").unwrap();
+    e.ok(&["sync", "push", "claude-my-proj"]);
+    assert_eq!(std::fs::read_to_string(remote.join("main.rs")).unwrap(), "v2");
+    assert!(e.root.join("uploaded/sandbox/.claude/skills/my-skill/SKILL.md").is_file());
+    assert!(!remote.join("my_proj").exists(), "workspace nested inside itself");
 }
 
 #[test]

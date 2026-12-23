@@ -5,6 +5,20 @@ use crate::state::Record;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+/// Upload a directory so its contents land directly in `target`. OpenShell
+/// follows `cp -r` and would create `target/<basename>` for a named
+/// directory, so upload `.` from inside it.
+pub fn upload_contents(os: &Openshell, id: &str, host: &Path, target: &str, no_git_ignore: bool) -> Result<()> {
+    let mut args = s(&["sandbox", "upload"]);
+    if no_git_ignore {
+        args.push("--no-git-ignore".into());
+    }
+    let dir = host.is_dir();
+    let source = if dir { ".".into() } else { host.to_string_lossy().into_owned() };
+    args.extend([id.to_string(), source, target.to_string()]);
+    os.run_quiet_in(&args, dir.then_some(host)).with_context(|| format!("uploading {}", host.display()))
+}
+
 /// Upload the host `.git` directory next to an uploaded workspace. Git-aware
 /// uploads skip it, and agents need it to commit.
 pub fn push_git_dir(os: &Openshell, name: &str, ws: &Path, target: &str) -> Result<()> {
@@ -24,12 +38,7 @@ pub fn push(os: &Openshell, rec: &Record, no_git_ignore: bool, with_git: bool) -
         if w.read_only && i > 0 {
             continue;
         }
-        let mut args = s(&["sandbox", "upload"]);
-        if no_git_ignore {
-            args.push("--no-git-ignore".into());
-        }
-        args.extend([rec.id.clone(), w.host.to_string_lossy().into_owned(), w.target.clone()]);
-        os.run_ok(&args)?;
+        upload_contents(os, &rec.id, &w.host, &w.target, no_git_ignore)?;
         if with_git && i == 0 {
             push_git_dir(os, &rec.id, &w.host, &w.target)?;
         }

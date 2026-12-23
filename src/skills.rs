@@ -243,7 +243,7 @@ pub fn provision(ctx: &Ctx, id: &str, dirs: &[&str], installed: &[Skill], mounte
             ctx.os.run_quiet(&s(&["sandbox", "exec", "--name", id, "--no-tty", "--", "mkdir", "-p", dir]))?;
             for skill in installed {
                 let target = format!("{dir}/{}", skill.name);
-                ctx.os.run_quiet(&s(&["sandbox", "upload", "--no-git-ignore", id, &skill.path.to_string_lossy(), &target]))?;
+                crate::sync::upload_contents(&ctx.os, id, &skill.path, &target, true)?;
             }
         }
     }

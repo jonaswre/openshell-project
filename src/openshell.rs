@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 pub struct Openshell {
@@ -102,6 +103,24 @@ impl Openshell {
         Ok(())
     }
 
+    /// `run_quiet` from another working directory.
+    pub fn run_quiet_in(&self, args: &[String], dir: Option<&Path>) -> Result<()> {
+        let Some(dir) = dir else { return self.run_quiet(args) };
+        if self.dry_run || self.verbose {
+            eprintln!("+ (cd {} && {})", shell_quote(&dir.to_string_lossy()), render(&self.bin, &self.full_args(args)));
+        }
+        if self.dry_run {
+            return Ok(());
+        }
+        let mut c = self.command(args);
+        // A relative OSBX_OPENSHELL must not resolve against `dir`.
+        if self.bin.contains('/') {
+            c = Command::new(std::path::absolute(&self.bin)?);
+            c.args(&self.global).args(args);
+        }
+        self.finish_quiet(c.current_dir(dir), args)
+    }
+
     /// A state-changing command whose output is only shown on failure.
     pub fn run_quiet(&self, args: &[String]) -> Result<()> {
         self.run_quiet_env(args, &[])
@@ -116,6 +135,10 @@ impl Openshell {
         for (k, v) in env {
             c.env(k, v);
         }
+        self.finish_quiet(&mut c, args)
+    }
+
+    fn finish_quiet(&self, c: &mut Command, args: &[String]) -> Result<()> {
         let o = c.stdin(Stdio::null()).output().with_context(|| self.spawn_err())?;
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);

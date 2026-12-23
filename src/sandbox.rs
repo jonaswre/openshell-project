@@ -527,12 +527,7 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         ]));
         if mode == WorkspaceMode::Copy {
             for (i, w) in wss.iter().enumerate() {
-                let mut a = s(&["sandbox", "upload"]);
-                if o.no_git_ignore || i > 0 {
-                    a.push("--no-git-ignore".into());
-                }
-                a.extend([id.clone(), w.host.to_string_lossy().into_owned(), w.target.clone()]);
-                ctx.os.run_quiet(&a)?;
+                crate::sync::upload_contents(&ctx.os, &id, &w.host, &w.target, o.no_git_ignore || i > 0)?;
                 if i == 0 {
                     crate::sync::push_git_dir(&ctx.os, &id, &w.host, &w.target)?;
                 }
