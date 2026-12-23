@@ -27,6 +27,7 @@ async function localGateway() {
         client.on("error", () => upstream.destroy());
         upstream.on("error", () => client.destroy());
         client.on("close", () => upstream.destroy());
+        upstream.on("close", hadError => { if (hadError) client.destroy(); });
         client.pipe(upstream).pipe(client);
     });
     relay.listen(0, "127.0.0.1");
@@ -159,7 +160,7 @@ function reportReady() {
 async function refreshAntigravity() {
     const token = execFileSync(binary, [
         "auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "2m", "--token-only",
-    ], { encoding: "utf8", timeout: 10000 }).trim();
+    ], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] }).trim();
     const ws = new WebSocket(origin + "/ws?orchestrationProtocol=2", {
         headers: { Authorization: "Bearer " + token },
     });

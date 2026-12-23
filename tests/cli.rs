@@ -316,6 +316,155 @@ exec sleep 30
 }
 
 #[test]
+fn proxy_request_streams_small_sse_chunks_immediately_and_sets_connection_close() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let e = Env::new("proxy-sse");
+    let cfg = e.root.join("config/osbx");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("cliproxy.token"), "test-secret\n").unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req = [0u8; 4096];
+        let _ = sock.read(&mut req).unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n").unwrap();
+        sock.flush().unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        let _ = sock.write_all(b"data: second\n\n");
+        let _ = sock.flush();
+    });
+
+    let mut child = e.cmd(&["proxy", "request", "--direct-port", &port.to_string()])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"POST /codex/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    let mut stdout = child.stdout.take().unwrap();
+    let (first_tx, first_rx) = mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut collected = String::new();
+        let mut buf = [0u8; 4096];
+        let mut notified = false;
+        loop {
+            let n = stdout.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if !notified && collected.contains("data: first\n\n") {
+                notified = true;
+                let _ = first_tx.send(collected.clone());
+            }
+        }
+        collected
+    });
+
+    let first = first_rx.recv_timeout(Duration::from_secs(2))
+        .expect("first small SSE chunk must arrive before upstream sends the rest or closes");
+    assert!(first.to_ascii_lowercase().contains("\r\nconnection: close\r\n"), "missing Connection: close: {first:?}");
+    release_tx.send(()).unwrap();
+    let full = reader.join().unwrap();
+    assert!(full.contains("data: second\n\n"), "missing second chunk: {full:?}");
+    assert!(child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[test]
+fn detached_tailcat_forward_and_serve_survive_later_stderr_writes() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let e = Env::new("tailcat-sigpipe");
+    let cfg = e.root.join("config/osbx");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("cliproxy.token"), "test-secret\n").unwrap();
+    let bin = e.root.join("bin");
+    let tailcat = bin.join("tailcat");
+    let address = "tcTemporaryServeAddressOnly1234567890";
+    std::fs::write(&tailcat, format!(r#"#!/usr/bin/env bash
+set -e
+if [ "$1" = "serve" ]; then
+  if [ -n "${{TAILCAT_ADDR_FILE:-}}" ]; then
+    hostport=${{TAILCAT_ADDR_FILE#tcp:}}
+    host=${{hostport%:*}}
+    port=${{hostport##*:}}
+    exec 3<>"/dev/tcp/$host/$port"
+    printf '%s\n' "{address}" >&3
+    exec 3>&-
+  else
+    printf '# Server listening with new address: %s\n' "{address}" >&2
+  fi
+  sleep 0.3
+  printf 'late serve stderr\n' >&2
+  exec sleep 30
+else
+  printf '# forwarding 127.0.0.1:45679 -> remote localhost:3774\n' >&2
+  sleep 0.3
+  printf 'late forward stderr\n' >&2
+  exec sleep 30
+fi
+"#)).unwrap();
+    std::fs::set_permissions(&tailcat, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Detached proxy serve must survive later stderr writes without storing the address.
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let serve = e.cmd(&["proxy", "serve", "--tailcat", "-d", "--direct-port", &port.to_string()])
+        .env("PATH", &path_env).output().unwrap();
+    assert!(serve.status.success(), "{}", String::from_utf8_lossy(&serve.stderr));
+    assert_eq!(String::from_utf8_lossy(&serve.stdout).trim(), address);
+    std::thread::sleep(Duration::from_millis(600));
+    let proxy_dir = e.root.join("state/osbx/proxy");
+    let serve_state: serde_json::Value = serde_json::from_slice(&std::fs::read(proxy_dir.join("tailcat")).unwrap()).unwrap();
+    let serve_pid = serve_state["pid"].as_u64().unwrap();
+    assert!(std::path::Path::new(&format!("/proc/{serve_pid}")).exists(), "detached tailcat serve died after stderr write");
+    for entry in std::fs::read_dir(&proxy_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            assert!(!text.contains(address), "secret tailcat address leaked into {}", p.display());
+        }
+    }
+    e.ok(&["proxy", "stop"]);
+
+    // 2. Detached tailcat forward must also survive later stderr writes.
+    let mut ssh = Command::new("sh").args(["-c", "read -r line", "ssh"]).stdin(Stdio::piped()).spawn().unwrap();
+    e.ok(&["create", "--name", "dev", "shell"]);
+    let rec_path = e.root.join("state/osbx/sandboxes/dev.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+    record["agent"] = "t3".into();
+    record["ports"] = serde_json::json!([{
+        "host_ip":"127.0.0.1", "host_port":3773, "sandbox_port":3773, "proto":"tcp4", "pid":ssh.id()
+    }]);
+    std::fs::write(&rec_path, record.to_string()).unwrap();
+    std::fs::write(e.ws().join("sbxenv.yaml"), "schemaVersion: \"1\"\nagent: t3\nname: dev\nworkspace: .\n").unwrap();
+    let mut child = e.cmd(&["env", "run", "-d", "--tailcat"])
+        .env("PATH", &path_env)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{address}").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    std::thread::sleep(Duration::from_millis(600));
+    // Re-running without stdin only succeeds if the detached forward process survived.
+    assert_eq!(e.ok(&["env", "run", "-d", "--tailcat"]), "dev\n");
+    e.ok(&["stop", "dev"]);
+    ssh.wait().unwrap();
+}
+
+#[test]
 fn create_without_path_has_no_workspace() {
     let e = Env::new("nows");
     let out = e.ok(&["create", "codex"]);

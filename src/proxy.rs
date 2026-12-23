@@ -4,14 +4,15 @@
 use crate::cli::ProxyCmd;
 use crate::{agents, http, out, plan, ports, sandbox, state};
 use anyhow::{Context, Result, bail};
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ROUTER_PORT: u16 = 3774;
 
@@ -66,6 +67,10 @@ fn stop_in(dir: &Path) -> Result<()> {
             }
         }
     }
+    match std::fs::remove_file(dir.join("tailcat.log")) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
     match std::fs::remove_file(dir.join("tailcat")) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
@@ -80,7 +85,7 @@ struct Tailcat {
 
 impl Tailcat {
     fn spawn(mut cmd: Command) -> Result<Self> {
-        let child = cmd.stderr(Stdio::piped()).spawn().context("starting tailcat (requires Tailcat 0.8 or newer)")?;
+        let child = cmd.spawn().context("starting tailcat (requires Tailcat 0.8 or newer)")?;
         Ok(Self { child, keep: false })
     }
 
@@ -120,16 +125,30 @@ fn background(cmd: &mut Command) {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 }
 
-fn forward(no_input: bool, detach: bool) -> Result<(Tailcat, u16)> {
+fn forward(name: &str, no_input: bool, detach: bool) -> Result<(Tailcat, u16)> {
     let address = out::read_secret("Temporary Tailcat address", no_input)?;
     if !address.starts_with("tc") || address.len() < 32 || !address.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
         bail!("expected the temporary tc… address printed by osbx proxy serve --tailcat");
     }
+    let dir = state::sessions_dir(name);
+    std::fs::create_dir_all(&dir)?;
+    let log_path = dir.join("tailcat.log");
+    // Avoid a stderr pipe whose closed read end would kill detached Go tailcat
+    // processes with SIGPIPE on the first later log write.
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&log_path)?;
     let mut cmd = Command::new("tailcat");
     if detach {
         background(&mut cmd);
     }
-    cmd.args(["--key=new", "forward", &address, "0:3774"]).stdin(Stdio::null());
+    cmd.args(["--key=new", "forward", &address, "0:3774"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file));
     #[cfg(target_os = "linux")]
     if !detach {
         // SAFETY: only the prctl syscall runs between fork and exec.
@@ -143,13 +162,32 @@ fn forward(no_input: bool, detach: bool) -> Result<(Tailcat, u16)> {
         }
     }
     let mut forward = Tailcat::spawn(cmd)?;
-    let mut line = String::new();
-    BufReader::new(forward.child.stderr.as_mut().unwrap()).read_line(&mut line)?;
-    let port = line.strip_prefix("# forwarding 127.0.0.1:")
-        .and_then(|s| s.split_once(" -> "))
-        .and_then(|(port, _)| port.parse().ok())
-        .context("Tailcat failed to bind; check the temporary address and Tailcat version")?;
-    Ok((forward, port))
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let parse_port = |text: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix("# forwarding 127.0.0.1:")
+                .and_then(|s| s.split_once(" -> "))
+                .and_then(|(port, _)| port.parse::<u16>().ok())
+        })
+    };
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            if let Some(port) = parse_port(&text) {
+                return Ok((forward, port));
+            }
+        }
+        if forward.child.try_wait()?.is_some() {
+            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if let Some(port) = parse_port(&text) {
+                return Ok((forward, port));
+            }
+            bail!("Tailcat failed to bind; check the temporary address and Tailcat version");
+        }
+        if Instant::now() >= deadline {
+            bail!("Tailcat timed out while binding; check the temporary address and Tailcat version");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 pub struct T3Launch<'a> {
@@ -203,7 +241,7 @@ pub fn run(
             ),
             _ => bail!("could not determine whether T3 is running in {}", rec.name),
         }
-        let (forward, port) = forward(ctx.no_input, detach)?;
+        let (forward, port) = forward(&rec.name, ctx.no_input, detach)?;
         session.set_tailcat_port(&rec.name, port)?;
         new_tunnel = Some((forward, port));
         Some(port)
@@ -283,18 +321,42 @@ fn serve_background(mut cmd: Command, port: u16) -> Result<i32> {
     if detached(&dir).is_some() {
         bail!("a detached proxy is already running; use osbx proxy stop before starting a new one");
     }
+    // Receive the ephemeral address over loopback TCP instead of a stderr pipe:
+    // keeping stderr on /dev/null never writes the secret address to disk and
+    // prevents Go tailcat from dying on SIGPIPE after this process exits.
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr_port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
     background(&mut cmd);
+    cmd.env("TAILCAT_ADDR_FILE", format!("tcp:127.0.0.1:{addr_port}"));
     let mut server = Tailcat::spawn(cmd)?;
-    let stderr = server.child.stderr.take().unwrap();
-    for line in BufReader::new(stderr).lines() {
-        let line = line?;
-        if let Some((_, address)) = line.split_once("Server listening with new address: ") {
-            server.persist(&dir, port)?;
-            println!("{address}");
-            return Ok(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let address = loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut text = String::new();
+                stream.read_to_string(&mut text)?;
+                let address = text.trim().to_owned();
+                if !address.is_empty() {
+                    break address;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if server.child.try_wait()?.is_some() {
+                    bail!("Tailcat exited before publishing the temporary address (requires Tailcat 0.8 or newer)");
+                }
+                if Instant::now() >= deadline {
+                    bail!("Tailcat timed out before publishing the temporary address");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.into()),
         }
-    }
-    bail!("Tailcat exited before publishing the temporary address")
+    };
+    server.persist(&dir, port)?;
+    println!("{address}");
+    Ok(0)
 }
 
 fn token() -> Result<String> {
@@ -381,6 +443,7 @@ fn relay(input: &mut impl BufRead, output: &mut impl Write, key: &str, direct_po
     let Some(req) = http::read_head(input)? else { return Ok(()) };
     let Some(first) = route(&req.first, direct_port.is_some()) else {
         output.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+        output.flush()?;
         return Ok(());
     };
     if req.get("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
@@ -390,7 +453,7 @@ fn relay(input: &mut impl BufRead, output: &mut impl Write, key: &str, direct_po
     let body = http::read_body(input, &req)?;
     let port = direct_port.unwrap_or(ROUTER_PORT);
     let mut upstream = TcpStream::connect(("127.0.0.1", port))?;
-    upstream.set_read_timeout(Some(Duration::from_secs(600)))?;
+    upstream.set_read_timeout(Some(Duration::from_secs(900)))?;
     // Rebuild the request. Client credentials, routing headers and framing
     // must never override the server's own values.
     let mut headers = vec![
@@ -400,15 +463,36 @@ fn relay(input: &mut impl BufRead, output: &mut impl Write, key: &str, direct_po
         ("Content-Length", body.len().to_string()),
         ("Connection", "close".into()),
     ];
-    for name in ["accept", "user-agent", "anthropic-version", "anthropic-beta", "openai-beta", "originator", "session_id"] {
+    for name in ["accept", "user-agent", "anthropic-version", "anthropic-beta", "openai-beta", "originator", "session_id", "session-id"] {
         if let Some(value) = req.get(name).filter(|v| !v.contains(['\r', '\n'])) {
             headers.push((name, value.into()));
         }
     }
     http::write_head(&mut upstream, &first, &[], &headers)?;
     upstream.write_all(&body)?;
-    // Keep SSE responses streaming, including their original framing.
-    io::copy(&mut upstream, output)?;
+    // Preserve framing verbatim while ensuring Connection: close so clients
+    // never pool a single-request Tailcat stream, and flush every chunk so
+    // piped stdout never buffers small SSE events.
+    let mut response = BufReader::new(upstream);
+    let Some(head) = http::read_head(&mut response)? else { return Ok(()) };
+    let mut out_head = format!("{}\r\n", head.first);
+    for (k, v) in &head.headers {
+        if !k.eq_ignore_ascii_case("connection") {
+            out_head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    out_head.push_str("Connection: close\r\n\r\n");
+    output.write_all(out_head.as_bytes())?;
+    output.flush()?;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = response.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        output.flush()?;
+    }
     Ok(())
 }
 
@@ -437,7 +521,7 @@ mod tests {
         let mut output = vec![];
         relay(&mut &request[..], &mut output, "trusted", Some(port)).unwrap();
         server.join().unwrap();
-        assert_eq!(output, response);
+        assert_eq!(output, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: example\n\n");
     }
 
     #[test]
