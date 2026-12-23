@@ -11,6 +11,26 @@ osbx passes NVIDIA GPUs into sandboxes through CDI. Inside, the sandbox gets
 only the `/dev/nvidia*` device nodes; it stays non-root, behind the egress
 proxy. Creating and driving sandboxes lives in `osbx-lifecycle`.
 
+## Inside a sandbox
+
+When `SANDBOX_NAME` is set, check device visibility with `nvidia-smi -L`.
+The CUDA version in `nvidia-smi` is the maximum the driver supports. Check
+`CUDA_VERSION` for the image version and `nvcc --version` for the compiler.
+Report the sandbox name, failing operation and minimum GPU or toolkit
+requirement. Give the user the corresponding host commands.
+
+For example, to compile CUDA 13 code, the user can launch a new development
+sandbox from the project directory on the host. Choose an unused name and
+keep the current sandbox for its saved work.
+
+```sh
+osbx image build --tag osbx/gpu-agent:cu130-devel --cuda-image nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
+osbx run --name dev-cu130 -t osbx/gpu-agent:cu130-devel --gpus 1 t3 .
+```
+
+For `osbx env run`, set `sandboxOptions.template` to the built image tag
+and `sandboxOptions.gpu` to `true` for all GPUs in a new environment.
+
 ## Check the host first
 
 ```sh

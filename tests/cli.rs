@@ -36,7 +36,20 @@ case "$1 $2" in
   "sandbox stop") echo Stopped > "$ROOT/sb/$3"; exit 0 ;;
   "sandbox start") echo Ready > "$ROOT/sb/$3"; exit 0 ;;
   "sandbox exec")
+    if [ -d "$ROOT/remote" ]; then
+      cd "$ROOT/remote" || exit 1
+      if [ -f "$ROOT/fail-transfer" ]; then
+        tar -cf - "new file"
+        exit 1
+      fi
+      while [ "$1" != "--" ]; do shift; done
+      shift
+      exec "$@"
+    fi
     case "$*" in
+      *" -- sh -s -- /sandbox/"*)
+        cat > "$ROOT/install-skills.sh"
+        exit 0 ;;
       *"/usr/bin/node -e "*)
         echo 'OSBX_T3_READY http://127.0.0.1:3773/pair#test'
         exit 0 ;;
@@ -197,6 +210,32 @@ fn run_reattaches_by_name_without_agent() {
 }
 
 #[test]
+fn env_run_detached_starts_t3_and_keeps_a_reused_sandbox_running() {
+    let e = Env::new("env-t3");
+    e.ok(&["create", "--name", "dev", "shell", "."]);
+    std::fs::write(e.ws().join("sbxenv.yaml"), "schemaVersion: \"1\"\nagent: t3\nname: dev\nworkspace: .\n").unwrap();
+    let mut ssh = Command::new("sh").args(["-c", "read -r line", "ssh"]).stdin(Stdio::piped()).spawn().unwrap();
+    let path = e.root.join("state/osbx/sandboxes/dev.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["agent"] = "t3".into();
+    record["detached"] = false.into();
+    record["ports"] = serde_json::json!([{
+        "host_ip":"127.0.0.1", "host_port":4773, "sandbox_port":3773, "proto":"tcp4", "pid":ssh.id()
+    }]);
+    std::fs::write(&path, record.to_string()).unwrap();
+    e.clear_log();
+    let output = e.osbx(&["env", "run", "-d"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"dev\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("T3 Code: http://127.0.0.1:3773/pair#test"));
+    let log = e.log().join("\n");
+    assert!(log.contains("http://127.0.0.1:4773") && log.contains("t3 --no-browser"));
+    assert!(!log.contains("sandbox create"));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()["detached"], true);
+    ssh.wait().unwrap();
+}
+
+#[test]
 fn detached_tailcat_survives_t3_exit_and_reuses_the_forward_until_stop() {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -220,7 +259,8 @@ exec sleep 30
         "host_ip":"127.0.0.1", "host_port":3773, "sandbox_port":3773, "proto":"tcp4", "pid":ssh.id()
     }]);
     std::fs::write(path, record.to_string()).unwrap();
-    let args = ["run", "-d", "--tailcat", "--name", "dev"];
+    std::fs::write(e.ws().join("sbxenv.yaml"), "schemaVersion: \"1\"\nagent: t3\nname: dev\nworkspace: .\n").unwrap();
+    let args = ["env", "run", "-d", "--tailcat"];
     let mut child = e.cmd(&args)
         .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -234,6 +274,9 @@ exec sleep 30
     assert!(!saved.contains(address));
     assert!(!e.log().join("\n").contains(address));
     assert_eq!(e.ok(&args), "dev\n"); // No address on stdin this time.
+    assert_eq!(e.ok(&["run", "-d", "--tailcat", "--name", "dev"]), "dev\n");
+    assert!(e.osbx(&["env", "run", "--tailcat"]).status.success());
+    assert!(!e.osbx(&["env", "run", "-d"]).status.success());
     assert_eq!(std::fs::read_to_string(&tunnel).unwrap(), saved);
     e.ok(&["stop", "dev"]);
     assert!(!tunnel.exists());
@@ -257,6 +300,64 @@ fn copy_mode_without_bind_mounts() {
     e.ok(&["create", "claude", "."]);
     let up = e.find("sandbox upload");
     assert_eq!(up, format!("sandbox upload claude-my-proj {} /sandbox/my_proj", p(&e.ws())));
+}
+
+#[test]
+fn pull_filters_ignored_builds_before_transfer_and_accepts_a_destination() {
+    let e = Env::new("pull");
+    e.ok(&["create", "shell", "."]);
+    let remote = e.root.join("remote");
+    std::fs::create_dir_all(remote.join("target/debug/build")).unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").current_dir(&remote).args(args).status().unwrap().success());
+    git(&["init", "-q"]);
+    std::fs::write(remote.join(".gitignore"), "/target/\n").unwrap();
+    std::fs::write(remote.join("target/debug/build/large.rmeta"), "exceeds quota").unwrap();
+    std::fs::write(remote.join("target/tracked"), "tracked").unwrap();
+    std::fs::write(remote.join("deleted"), "old").unwrap();
+    git(&["add", "-f", "target/tracked", "deleted"]);
+    std::fs::remove_file(remote.join("deleted")).unwrap();
+    std::fs::write(remote.join("new file"), "from sandbox").unwrap();
+    std::fs::write(e.ws().join("deleted"), "local").unwrap();
+
+    e.ok(&["sync", "pull", "shell-my-proj"]);
+    assert_eq!(std::fs::read_to_string(e.ws().join("target/tracked")).unwrap(), "tracked");
+    assert_eq!(std::fs::read_to_string(e.ws().join("deleted")).unwrap(), "local");
+    assert!(!e.ws().join("target/debug").exists());
+    assert!(!e.ws().join(".git").exists());
+    let into = e.root.join("ws/docs");
+    std::fs::write(remote.join("new file"), "second copy").unwrap();
+    let result = e.cmd(&["sync", "pull", "shell-my-proj", "."]).current_dir(&into).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(std::fs::read_to_string(into.join("new file")).unwrap(), "second copy");
+    assert_eq!(std::fs::read_to_string(e.ws().join("new file")).unwrap(), "from sandbox");
+
+    e.ok(&["sync", "pull", "shell-my-proj", "export", "--no-git-ignore", "--exclude", "target"]);
+    assert!(e.ws().join("export/new file").is_file());
+    assert!(!e.ws().join("export/target").exists());
+    assert!(!e.ws().join("export/.git").exists());
+    e.ok(&["sync", "pull", "shell-my-proj", "full", "--with-git", "--no-git-ignore"]);
+    assert!(e.ws().join("full/.git/HEAD").is_file());
+    assert!(e.ws().join("full/target/debug/build/large.rmeta").is_file());
+
+    std::fs::write(e.root.join("fail-transfer"), "").unwrap();
+    assert!(!e.osbx(&["sync", "pull", "shell-my-proj"]).status.success());
+    assert_eq!(std::fs::read_to_string(e.ws().join("new file")).unwrap(), "from sandbox");
+}
+
+#[test]
+fn sandbox_skills_are_bundled_and_can_be_disabled() {
+    let e = Env::new("skills");
+    e.ok(&["create", "codex", "."]);
+    assert!(e.log().iter().any(|line| line.ends_with("-- sh -s -- /sandbox/.codex/skills")));
+    let script = e.root.join("install-skills.sh");
+    let contents = std::fs::read_to_string(&script).unwrap();
+    assert!(contents.contains("install_skill osbx-network-credentials "));
+    assert!(!e.root.join("data/osbx/skills").exists());
+    std::fs::remove_file(&script).unwrap();
+
+    e.ok(&["create", "claude", ".", "--skills", "off"]);
+    assert!(!script.exists());
+    assert!(e.log().iter().any(|line| line.ends_with(" /sandbox/.claude/CLAUDE.md")));
 }
 
 #[test]
@@ -469,6 +570,7 @@ lifecycle:
 "#,
     )
     .unwrap();
+    assert!(!e.osbx(&["env", "run", "--tailcat", "--force"]).status.success());
     assert!(!e.osbx(&["env", "create"]).status.success(), "needs --force without a terminal");
     e.ok(&["env", "create", "-f", "--env-arg", "level=high"]);
     let create = e.find("sandbox create");

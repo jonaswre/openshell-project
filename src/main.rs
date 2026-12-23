@@ -197,7 +197,9 @@ fn real_main(cli: Cli) -> Result<i32> {
                 WorkspaceMode::None => bail!("{name} has no workspace"),
             }
             match dir {
-                SyncDir::Pull { with_git, .. } => sync::pull(&ctx.os, &rec, with_git)?,
+                SyncDir::Pull { destination, with_git, no_git_ignore, exclude, .. } => {
+                    sync::pull(&ctx.os, &rec, destination.as_deref(), with_git, no_git_ignore, &exclude)?;
+                }
                 SyncDir::Push { no_git_ignore, no_git, .. } => sync::push(&ctx.os, &rec, no_git_ignore, !no_git)?,
             }
             Ok(0)

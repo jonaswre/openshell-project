@@ -13,9 +13,6 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// Where the shared skills store is mounted read-only.
-const SKILLS_MOUNT: &str = "/opt/osbx/skills";
-
 pub struct Ctx {
     pub os: Openshell,
     pub no_input: bool,
@@ -410,29 +407,25 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
     }
 
     // Skills store.
-    let skills_mode = match o.skills {
-        Some(m) => m,
-        None => match settings::get_str("skills.defaultMode").as_str() {
-            "off" => SkillsMode::Off,
-            "readwrite" => SkillsMode::Readwrite,
-            _ => SkillsMode::Readonly,
-        },
-    };
+    let skills_mode = o.skills.or_else(|| skills::mode(&settings::get_str("skills.defaultMode"))).unwrap_or(SkillsMode::Readonly);
     let mut extra_mounts = kit.mounts.clone();
-    let skill_dir = skills::agent_dir(req.agent.name);
+    let skill_dirs = skills::agent_dirs(req.agent.name);
     let installed = skills::list();
-    if let (Some(dir), true) = (skill_dir, mode == WorkspaceMode::Mount || state::bind_mounts_enabled()) {
+    let mount_skills = mode == WorkspaceMode::Mount || state::bind_mounts_enabled();
+    if !skill_dirs.is_empty() && mount_skills {
         match skills_mode {
             SkillsMode::Off => {}
             // The store is mounted read-only outside the home and linked
             // into the agent's skills directory, which stays writable.
             SkillsMode::Readonly if !installed.is_empty() => {
-                extra_mounts.push((skills::store(), SKILLS_MOUNT.into(), true));
+                extra_mounts.push((skills::store(), skills::READONLY_MOUNT.into(), true));
             }
             SkillsMode::Readonly => {}
             SkillsMode::Readwrite => {
                 std::fs::create_dir_all(skills::store())?;
-                extra_mounts.push((skills::store(), dir.to_string(), false));
+                for dir in &skill_dirs {
+                    extra_mounts.push((skills::store(), dir.to_string(), false));
+                }
             }
         }
     }
@@ -545,29 +538,6 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
                 }
             }
         }
-        if let (Some(dir), SkillsMode::Readonly, true) =
-            (skill_dir, skills_mode, mode == WorkspaceMode::Mount || state::bind_mounts_enabled())
-        {
-            if !installed.is_empty() {
-                let mut script = format!("mkdir -p '{dir}'");
-                for sk in &installed {
-                    script.push_str(&format!(" && ln -sfn '{SKILLS_MOUNT}/{0}' '{dir}/{0}'", sk.name));
-                }
-                ctx.os.run_quiet(&s(&["sandbox", "exec", "--name", &id, "--no-tty", "--no-login-shell", "--", "sh", "-c", &script]))?;
-            }
-        }
-        if let (Some(dir), false) = (skill_dir, mode == WorkspaceMode::Mount || state::bind_mounts_enabled()) {
-            if skills_mode != SkillsMode::Off && !installed.is_empty() {
-                ctx.os.run_quiet(&s(&["sandbox", "exec", "--name", &id, "--no-tty", "--", "mkdir", "-p", dir]))?;
-                for sk in &installed {
-                    ctx.os.run_quiet(&[
-                        s(&["sandbox", "upload", "--no-git-ignore", &id]),
-                        vec![sk.path.to_string_lossy().into_owned(), format!("{dir}/{}", sk.name)],
-                    ]
-                    .concat())?;
-                }
-            }
-        }
         if let Some(target) = &clone_target {
             setup_clone(ctx, &mut rec, target)?;
         }
@@ -579,6 +549,9 @@ pub fn create(ctx: &Ctx, req: CreateReq) -> Result<Record> {
         }
         if let Some(data) = &req.restore_home {
             crate::kitrun::exec_stdin(ctx, &id, &s(&["tar", "-C", "/sandbox", "-xf", "-"]), &[], data)?;
+        }
+        if skills_mode != SkillsMode::Off && !skill_dirs.is_empty() {
+            skills::provision(ctx, &id, &skill_dirs, &installed, mount_skills, skills_mode)?;
         }
         if let Some(host) = wss.first().map(|w| &w.host).filter(|h| crate::context::has_mise(&rec) && has_mise_config(h)) {
             mise_bootstrap(ctx, &rec, host, o.no_progress);
@@ -877,7 +850,9 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
         None => rec.workdir.clone(),
     };
     let code = if let Some(session) = tailcat_session {
-        crate::proxy::run(ctx, &rec, session, &workdir, &env, a)
+        crate::proxy::run(ctx, &rec, session, crate::proxy::T3Launch {
+            workdir: &workdir, env: &env, args: &a.agent_args, detach: a.detach, tailcat: true,
+        })
     } else {
         let argv = launch_argv(&rec, !a.no_yolo, &a.agent_args);
         let _session = state::attach(&rec.name);
@@ -894,7 +869,7 @@ pub fn run_cmd(ctx: &Ctx, a: &RunArgs) -> Result<i32> {
     code
 }
 
-fn mark_detached(ctx: &Ctx, rec: &mut Record) -> Result<i32> {
+pub fn mark_detached(ctx: &Ctx, rec: &mut Record) -> Result<i32> {
     if !rec.detached {
         rec.detached = true;
         save(ctx, rec)?;
@@ -1354,21 +1329,14 @@ pub fn cp_cmd(ctx: &Ctx, src: &str, dst: &str, follow: bool) -> Result<i32> {
             let dst_path = PathBuf::from(dst);
             let final_dst = if dst.ends_with('/') || dst_path.is_dir() { dst_path.join(&base) } else { dst_path };
             let args = exec_sh(&rec.id, PACK, &[path.trim_end_matches('/'), h]);
-            if ctx.os.dry_run || ctx.os.verbose {
-                eprintln!("+ {} | tar -x", crate::openshell::render(&ctx.os.bin, &args));
-            }
             if ctx.os.dry_run {
+                eprintln!("+ {} | tar -x", crate::openshell::render(&ctx.os.bin, &args));
                 return Ok(0);
             }
             let scratch = std::env::temp_dir().join(format!("osbx-cp-{}-{}", std::process::id(), netpolicy::now()));
             std::fs::create_dir_all(&scratch)?;
             let r = (|| -> Result<()> {
-                let mut ex = ctx.os.command(&args).stdout(Stdio::piped()).spawn().with_context(|| format!("running {}", ctx.os.bin))?;
-                let tst = Command::new("tar").arg("-C").arg(&scratch).arg("-xf").arg("-").stdin(ex.stdout.take().unwrap()).status()?;
-                let st = ex.wait()?;
-                if !st.success() || !tst.success() {
-                    bail!("copying {sb}:{path} failed (does it exist?)");
-                }
+                crate::sync::extract_tar(&ctx.os, &args, &scratch).with_context(|| format!("copying {sb}:{path}"))?;
                 let got = scratch.join(&base);
                 if let Some(parent) = final_dst.parent().filter(|p| !p.as_os_str().is_empty()) {
                     std::fs::create_dir_all(parent)?;

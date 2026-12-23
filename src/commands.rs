@@ -1662,13 +1662,9 @@ fn env_apply(
             Some(other) => bail!("sandboxOptions.pullPolicy {other:?}: use always, missing or never"),
         },
         clone: clone.unwrap_or_else(|| env.workspace().is_some_and(|(_, c)| c)),
-        skills: match o.skills.as_deref() {
-            Some("off") => Some(SkillsMode::Off),
-            Some("readonly") => Some(SkillsMode::Readonly),
-            Some("readwrite") => Some(SkillsMode::Readwrite),
-            None => None,
-            Some(other) => bail!("sandboxOptions.skills {other:?}: use off, readonly or readwrite"),
-        },
+        skills: o.skills.as_deref().map(|value| {
+            skills::mode(value).with_context(|| format!("sandboxOptions.skills {value:?}: use off, readonly or readwrite"))
+        }).transpose()?,
         gpus: match o.gpu {
             Some(true) => Some("all".into()),
             Some(false) => Some("none".into()),
@@ -1758,27 +1754,58 @@ pub fn env_cmd(ctx: &Ctx, cmd: EnvCmd) -> Result<i32> {
             }
             Ok(0)
         }
-        EnvCmd::Run { paths, common, clone, detach, force, skip_host_commands, args } => {
+        EnvCmd::Run { paths, common, clone, detach, tailcat, force, skip_host_commands, args } => {
             let env = env_load(&paths, &common)?;
+            let f = &env.file;
+            let builtin_t3 = env.agent() == "t3" && f.entrypoint.is_none();
+            if tailcat && !builtin_t3 {
+                bail!("--tailcat requires agent: t3 with the built-in entrypoint");
+            }
             let name = env.name(common.name.as_deref());
-            let (mut rec, _) = env_apply(ctx, &env, &common, &name, clone, force, skip_host_commands, detach)?;
+            let (mut rec, created) = env_apply(ctx, &env, &common, &name, clone, force, skip_host_commands, detach && !builtin_t3)?;
+            if !created {
+                if let Some(template) = &f.sandbox_options.template {
+                    let current = rec.template.as_ref().unwrap_or(&rec.image);
+                    if template != current {
+                        eprintln!("osbx: {name} still uses {current}. Run `osbx env run --name <new-name>` to use {template}.");
+                    }
+                }
+            }
+            let run_t3 = builtin_t3 && rec.agent == "t3" && rec.launch.is_none();
+            if tailcat && !run_t3 {
+                bail!("--tailcat requires a T3 sandbox");
+            }
+            let session = state::attach(&rec.name);
             sandbox::ensure_running(ctx, &mut rec)?;
+            if run_t3 {
+                let session = session.context("recording T3 session")?;
+                if rec.ports.iter().any(|p| !crate::ports::is_active(p)) && !ctx.os.dry_run {
+                    crate::ports::reactivate(&ctx.os, &mut rec);
+                    state::save(&rec)?;
+                }
+                let launch = crate::proxy::T3Launch {
+                    workdir: &rec.workdir,
+                    env: &[],
+                    args: if args.is_empty() { f.cmd.as_deref().unwrap_or_default() } else { &args },
+                    detach,
+                    tailcat,
+                };
+                let code = crate::proxy::run(ctx, &rec, session, launch)?;
+                if detach && code == 0 {
+                    return sandbox::mark_detached(ctx, &mut rec);
+                }
+                return Ok(code);
+            }
             if detach {
-                println!("{}", rec.name);
-                return Ok(0);
+                return sandbox::mark_detached(ctx, &mut rec);
             }
             let agent = crate::agents::find(&rec.agent).unwrap_or_else(|| crate::agents::find("shell").unwrap());
-            let f = &env.file;
             let argv: Vec<String> = match (&f.entrypoint, &f.cmd) {
                 (Some(ep), cmd) => ep.iter().cloned().chain(if args.is_empty() { cmd.clone().unwrap_or_default() } else { args.clone() }).collect(),
                 (None, Some(cmd)) => agent.entry.iter().map(|x| x.to_string()).chain(if args.is_empty() { cmd.clone() } else { args.clone() }).collect(),
                 (None, None) => sandbox::launch_argv(&rec, true, &args),
             };
-            let code = {
-                let _session = state::attach(&rec.name);
-                ctx.os.run(&plan::exec_args(&rec.id, &rec.workdir, plan::Tty::Auto, &[], &argv))?
-            };
-            Ok(code)
+            ctx.os.run(&plan::exec_args(&rec.id, &rec.workdir, plan::Tty::Auto, &[], &argv))
         }
         EnvCmd::Exec { common, env, env_file, interactive, no_progress, tty, user, workdir, rest } => {
             let (paths, command) = match rest.iter().position(|a| a == "--") {

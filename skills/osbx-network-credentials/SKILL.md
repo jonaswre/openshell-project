@@ -12,7 +12,17 @@ the proxy allows only what the policy names. Secrets live on the host: the
 sandbox sees a **placeholder**, and the proxy swaps in the real value only on
 requests to that secret's hosts. Sandbox lifecycle lives in `osbx-lifecycle`.
 
-## Unblock a request
+## Inside a sandbox
+
+When `SANDBOX_NAME` is set, report the destination, port and reason for
+access. Give the user a host command with the actual name in place of
+`app-box`. For example, request
+`osbx policy allow network --sandbox app-box api.example.com:443` for
+a blocked HTTPS host or `osbx secret set --sandbox app-box github` for a
+missing GitHub credential. Keep secret values out of chat and logs.
+Retry the original operation after the user applies the change.
+
+## Unblock a request on the host
 
 Work this loop until the request goes through:
 
@@ -105,8 +115,8 @@ The user then supplies the value at the prompt (or with `--value-stdin`).
 Scope a secret to one sandbox with `--sandbox S`. See
 `osbx secret set-custom --help` for placeholders and refresh commands.
 
-Inside the sandbox, `echo $OPENAI_API_KEY` shows a placeholder: that is
-expected. Credentials are injected only on HTTPS requests to the service's
+Check whether a variable is set without printing it, e.g.
+`test -n "$OPENAI_API_KEY"`. Credentials are injected only on HTTPS requests to the service's
 hosts (port 443), so a request to another host, or over plain HTTP, carries
 the placeholder and fails authentication.
 

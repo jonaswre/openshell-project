@@ -1,11 +1,25 @@
 //! sbx `skills`: a shared skills store linked into each sandbox's agent
 //! skills directory (read-only by default).
 
+use crate::cli::SkillsMode;
+use crate::openshell::{s, shell_quote};
+use crate::sandbox::Ctx;
 use crate::state;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+pub const READONLY_MOUNT: &str = "/opt/osbx/skills";
+
+pub fn mode(value: &str) -> Option<SkillsMode> {
+    match value {
+        "readonly" => Some(SkillsMode::Readonly),
+        "readwrite" => Some(SkillsMode::Readwrite),
+        "off" => Some(SkillsMode::Off),
+        _ => None,
+    }
+}
 
 pub fn store() -> PathBuf {
     state::data_dir().join("skills")
@@ -192,11 +206,17 @@ pub fn import_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The agent's skills directory inside the sandbox (HOME is /sandbox).
-pub fn agent_dir(agent: &str) -> Option<&'static str> {
+/// T3 launches its providers in the same home, each with its own discovery path.
+pub fn agent_dirs(agent: &str) -> Vec<&'static str> {
+    let providers = if agent == "t3" { crate::agents::T3_PROVIDERS } else { std::slice::from_ref(&agent) };
+    providers.iter().filter_map(|provider| agent_dir(provider)).collect()
+}
+
+fn agent_dir(agent: &str) -> Option<&'static str> {
     Some(match agent {
         "claude" => "/sandbox/.claude/skills",
         "codex" => "/sandbox/.codex/skills",
+        "antigravity" => "/sandbox/.gemini/config/skills",
         "copilot" => "/sandbox/.copilot/skills",
         "cursor" => "/sandbox/.cursor/skills",
         "droid" => "/sandbox/.factory/skills",
@@ -205,6 +225,56 @@ pub fn agent_dir(agent: &str) -> Option<&'static str> {
         "shell" | "docker-agent" | "kiro" | "devin" => "/sandbox/.agents/skills",
         _ => return None,
     })
+}
+
+// Ship with the CLI so existing images and copy-only gateways also get the guides.
+const BUILTINS: &[(&str, &str)] = &[
+    ("osbx-lifecycle", include_str!("../skills/osbx-lifecycle/SKILL.md")),
+    ("osbx-network-credentials", include_str!("../skills/osbx-network-credentials/SKILL.md")),
+    ("osbx-gpu", include_str!("../skills/osbx-gpu/SKILL.md")),
+    ("osbx-kits", include_str!("../skills/osbx-kits/SKILL.md")),
+];
+
+/// Gateways without bind mounts need a copy of each user-installed skill.
+/// With writable mounts the provider directories already hold the store.
+pub fn provision(ctx: &Ctx, id: &str, dirs: &[&str], installed: &[Skill], mounted: bool, mode: SkillsMode) -> Result<()> {
+    if !mounted && !installed.is_empty() {
+        for dir in dirs {
+            ctx.os.run_quiet(&s(&["sandbox", "exec", "--name", id, "--no-tty", "--", "mkdir", "-p", dir]))?;
+            for skill in installed {
+                let target = format!("{dir}/{}", skill.name);
+                ctx.os.run_quiet(&s(&["sandbox", "upload", "--no-git-ignore", id, &skill.path.to_string_lossy(), &target]))?;
+            }
+        }
+    }
+    let links = if mounted && mode == SkillsMode::Readonly { installed } else { &[] };
+    let mut argv = s(&["sh", "-s", "--"]);
+    argv.extend(s(dirs));
+    crate::kitrun::exec_stdin(ctx, id, &argv, &[], install_script(links).as_bytes())
+}
+
+/// Pass the guides on stdin once, even when T3 has several providers.
+/// Shared skills and files already in the sandbox take precedence.
+fn install_script(links: &[Skill]) -> String {
+    let mut script = String::from(r#"set -e
+install_skill() {
+    dest="$dir/$1"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then return; fi
+    mkdir -p "$dest"
+    printf '%s' "$2" > "$dest/SKILL.md"
+}
+for dir do
+    mkdir -p "$dir"
+"#);
+    for skill in links {
+        let name = shell_quote(&skill.name);
+        script.push_str(&format!("    ln -sfn {READONLY_MOUNT}/{name} \"$dir\"/{name}\n"));
+    }
+    for (name, body) in BUILTINS {
+        script.push_str(&format!("    install_skill {name} {}\n", shell_quote(body)));
+    }
+    script.push_str("done\n");
+    script
 }
 
 #[cfg(test)]
@@ -216,6 +286,30 @@ mod tests {
         assert_eq!(repo_url("anthropics/skills"), "https://github.com/anthropics/skills.git");
         assert_eq!(repo_url("https://x/y.git"), "https://x/y.git");
         assert_eq!(agent_dir("claude"), Some("/sandbox/.claude/skills"));
+    }
+
+    #[test]
+    fn t3_provisions_each_provider_and_keeps_user_skills() {
+        let dirs = agent_dirs("t3");
+        assert_eq!(dirs, ["/sandbox/.claude/skills", "/sandbox/.codex/skills", "/sandbox/.gemini/config/skills"]);
+        let root = std::env::temp_dir().join(format!("osbx-t3-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let targets: Vec<_> = dirs.iter().map(|dir| root.join(dir.strip_prefix("/sandbox/").unwrap())).collect();
+        let script = root.join("install.sh");
+        std::fs::write(&script, install_script(&[])).unwrap();
+        let install = || assert!(std::process::Command::new("sh").arg(&script).args(&targets).status().unwrap().success());
+        install();
+        for dir in &targets {
+            for (name, body) in BUILTINS {
+                assert_eq!(std::fs::read_to_string(dir.join(name).join("SKILL.md")).unwrap(), *body);
+            }
+        }
+        let custom = targets[0].join("osbx-gpu/SKILL.md");
+        std::fs::write(&custom, "my GPU instructions").unwrap();
+        install();
+        assert_eq!(std::fs::read_to_string(custom).unwrap(), "my GPU instructions");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,12 +1,12 @@
-// Runs in the sandbox. The only upstream address here is the GPU host's
-// temporary loopback forward. T3 keeps this profile across reconnects.
+// Runs in the sandbox. Plain T3 uses its normal profile. Tailcat uses a
+// separate profile and the GPU host's temporary loopback forward.
 const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const net = require("node:net");
 const { setTimeout: delay } = require("node:timers/promises");
 
-const { port, detached, resume, baseUrl } = JSON.parse(process.argv[1]);
+const { port, detached, resume, baseUrl, direct } = JSON.parse(process.argv[1]);
 const [binary, ...args] = process.argv.slice(2);
 const profile = "/sandbox/.t3-tailcat";
 const settings = profile + "/userdata/settings.json";
@@ -73,6 +73,20 @@ async function configure(base) {
     for (const directory of ["userdata", "claude", "codex-home"]) {
         fs.mkdirSync(profile + "/" + directory, { recursive: true, mode: 0o700 });
     }
+    // These providers use isolated credential homes. Share only instructions
+    // and skills with their ordinary sandbox profiles.
+    for (const [source, target] of [
+        [".claude/skills", "claude/skills"], [".claude/CLAUDE.md", "claude/CLAUDE.md"],
+        [".codex/skills", "codex-home/skills"], [".codex/AGENTS.md", "codex-home/AGENTS.md"],
+    ]) {
+        const path = "/sandbox/" + source;
+        if (!fs.existsSync(path)) continue;
+        try {
+            fs.symlinkSync(path, profile + "/" + target);
+        } catch (error) {
+            if (error.code !== "EEXIST") throw error;
+        }
+    }
     // T3 probes these binaries separately from starting sessions. Use the
     // same gateway settings for both, including Codex app-server probes.
     write(profile + "/codex", `#!/bin/sh
@@ -98,13 +112,27 @@ exec /usr/local/bin/agy "$@"
 }
 
 async function listening() {
-    const response = await fetch(origin, { signal: AbortSignal.timeout(2000) }).catch(() => null);
-    await response?.body?.cancel();
-    return response?.ok;
+    // T3 binds its port before finishing database migrations. Wait for the
+    // same discovery response the client needs before issuing a pairing link.
+    for (let attempt = 0; attempt < 60; attempt++) {
+        const response = await fetch(origin + "/.well-known/t3/environment", {
+            redirect: "error", signal: AbortSignal.timeout(2000),
+        }).catch(error => {
+            if (error.cause?.code === "ECONNREFUSED") return null;
+            throw error;
+        });
+        if (!response) return false;
+        const info = await response.json().catch(() => null);
+        if (response.ok && info?.environmentId && info.serverVersion) return true;
+        if (response.status !== 503) throw new Error("Expected a T3 environment on " + origin);
+        await delay(1000);
+    }
+    throw new Error("T3 is still starting on " + origin);
 }
 
 function reportReady() {
-    const pairing = execFileSync(binary, [
+    // A direct launch can wrap the T3 command in the Codex auth setup shell.
+    const pairing = execFileSync("t3", [
         "auth", "pairing", "create", "--base-url", baseUrl, "--json",
     ], { encoding: "utf8", timeout: 10000 });
     const link = JSON.parse(pairing).pairUrl;
@@ -140,19 +168,21 @@ async function refreshAntigravity() {
 }
 
 async function start() {
-    process.env.T3CODE_HOME = profile;
-    if ((detached || resume) && await listening()) {
+    if (!direct) process.env.T3CODE_HOME = profile;
+    if (await listening()) {
         if (!resume) throw new Error("T3 already has a listener on " + origin);
         reportReady();
         return;
     }
-    await configure(await localGateway());
+    if (!direct) await configure(await localGateway());
     const server = spawn(binary, args, { stdio: detached ? "ignore" : "inherit" });
+    process.on("exit", () => server.kill());
     server.on("error", error => { throw error; });
     server.on("exit", code => process.exit(code ?? 1));
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
         process.on(signal, () => server.kill(signal));
     }
+    if (direct && !detached) return;
     for (let attempt = 0; attempt < 30; attempt++) {
         if (await listening()) {
             if (detached) {
@@ -163,6 +193,7 @@ async function start() {
                     throw error;
                 }
             }
+            if (direct) return;
             refreshAntigravity().catch(() => {
                 if (!detached) console.error("osbx: refresh Antigravity models in T3 provider settings");
             });
@@ -177,6 +208,6 @@ async function start() {
 }
 
 start().catch(error => {
-    console.error("osbx: Tailcat setup failed. Check the trusted server and address.", error.message);
+    console.error(direct ? "osbx: T3 startup failed." : "osbx: Tailcat setup failed. Check the trusted server and address.", error.message);
     process.exit(1);
 });

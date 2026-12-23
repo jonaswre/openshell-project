@@ -1,7 +1,7 @@
 //! CLIProxyAPI over Tailcat. Tailcat starts a fixed handler
 //! per connection, so there is no unauthenticated listener on the server.
 
-use crate::cli::{ProxyCmd, RunArgs};
+use crate::cli::ProxyCmd;
 use crate::{agents, http, out, plan, ports, sandbox, state};
 use anyhow::{Context, Result, bail};
 use std::io::{self, BufRead, BufReader, Write};
@@ -152,49 +152,66 @@ fn forward(no_input: bool, detach: bool) -> Result<(Tailcat, u16)> {
     Ok((forward, port))
 }
 
+pub struct T3Launch<'a> {
+    pub workdir: &'a str,
+    pub env: &'a [(String, String)],
+    pub args: &'a [String],
+    pub detach: bool,
+    pub tailcat: bool,
+}
+
 pub fn run(
     ctx: &sandbox::Ctx,
     rec: &state::Record,
     session: state::Session,
-    workdir: &str,
-    env: &[(String, String)],
-    args: &RunArgs,
+    launch: T3Launch<'_>,
 ) -> Result<i32> {
+    let T3Launch { workdir, env, args, detach, tailcat } = launch;
     if ctx.os.dry_run {
-        eprintln!("osbx: would forward CLIProxyAPI through Tailcat and start T3");
+        eprintln!("osbx: would start T3{}", if tailcat { " with CLIProxyAPI through Tailcat" } else { "" });
         return Ok(0);
     }
+    let _startup = detach.then(|| state::lock(&state::sessions_dir(&rec.name).join("t3-start"))).transpose()?;
     let mut new_tunnel = None;
-    let port = if let Some(port) = detached_port(&rec.name) {
-        port
+    let port = if !tailcat {
+        if !state::tailcat_ports(&rec.name).is_empty() {
+            bail!("{} uses a Tailcat tunnel; resume it with --tailcat", rec.name);
+        }
+        None
+    } else if let Some(port) = detached_port(&rec.name) {
+        Some(port)
     } else {
         if !state::tailcat_ports(&rec.name).is_empty() {
             bail!("a Tailcat session is already running in {}", rec.name);
         }
-        let (forward, port) = forward(ctx.no_input, args.detach)?;
+        let (forward, port) = forward(ctx.no_input, detach)?;
         session.set_tailcat_port(&rec.name, port)?;
-        new_tunnel = Some(forward);
-        port
+        new_tunnel = Some((forward, port));
+        Some(port)
     };
     let resume = new_tunnel.is_none();
-    let mut options = serde_json::json!({"port": port, "detached": args.detach, "resume": resume});
-    if args.detach || resume {
+    let mut options = serde_json::json!({"port": port, "detached": detach, "resume": resume, "direct": !tailcat});
+    if detach || resume {
         let server_port = rec.env.iter().find(|(k, _)| k == "T3CODE_PORT").and_then(|(_, v)| v.parse().ok()).unwrap_or(3773);
         options["baseUrl"] = ports::local_url(rec, server_port)?.into();
     }
     let mut argv = vec!["/usr/bin/node".into(), "-e".into(), include_str!("../assets/tailcat.cjs").into(), options.to_string()];
-    argv.extend(agents::find("t3").unwrap().argv(false, &args.agent_args));
+    if tailcat {
+        argv.extend(agents::find("t3").unwrap().argv(false, args));
+    } else {
+        argv.extend(sandbox::launch_argv(rec, true, args));
+    }
     let result = (|| {
         if new_tunnel.is_some() {
             sandbox::apply_policy(ctx, rec)?;
         }
-        if args.detach {
+        if detach {
             let cmd = ctx.os.command(&plan::exec_args(&rec.id, workdir, plan::Tty::Off, env, &argv));
             let url = start_background(cmd)?;
-            if let Some(forward) = &mut new_tunnel {
+            if let Some((forward, port)) = &mut new_tunnel {
                 let dir = state::sessions_dir(&rec.name);
                 let _lock = state::lock(&dir)?;
-                forward.persist(&dir, port)?;
+                forward.persist(&dir, *port)?;
             }
             eprintln!("T3 Code: {url}");
             Ok(0)
@@ -202,7 +219,7 @@ pub fn run(
             ctx.os.run(&plan::exec_args(&rec.id, workdir, plan::Tty::Auto, env, &argv))
         }
     })();
-    let cleanup = new_tunnel.as_ref().is_some_and(|forward| !forward.keep);
+    let cleanup = new_tunnel.as_ref().is_some_and(|(forward, _)| !forward.keep);
     drop(new_tunnel);
     drop(session);
     if cleanup && ctx.os.phase(&rec.id).is_some_and(|phase| crate::openshell::status_of(&phase) == "running") {
@@ -230,7 +247,7 @@ fn start_background(mut cmd: Command) -> Result<String> {
             }
             eprintln!("{line}");
         }
-        bail!("Tailcat session exited before T3 was ready")
+        bail!("sandbox session exited before T3 was ready")
     })();
     if startup.is_err() {
         let _ = child.kill();

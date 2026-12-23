@@ -13,7 +13,19 @@ optionally, NVIDIA GPUs. Its CLI is Docker `sbx`'s, so sbx habits carry over.
 Network rules and secrets live in `osbx-network-credentials`, GPUs in
 `osbx-gpu`, kits in `osbx-kits`.
 
-## Ground rules for agents
+## Inside a sandbox
+
+When `SANDBOX_NAME` is set, run project commands directly. For host
+operations, explain what the task needs and give the user the exact
+`osbx` command with the actual name in place of `app-box`. For example,
+request `osbx port publish app-box 8080` for a development server or
+`osbx cp ./data.csv app-box:/sandbox/data.csv` for a missing file.
+
+Use the startup instructions to identify the workspace mode. Save work
+from a private clone, copied workspace or sandbox home before requesting
+a replacement sandbox.
+
+## On the host
 
 - **Stay headless.** `osbx run AGENT` without `-d` opens an interactive agent
   session and blocks your shell. Create with `osbx run -d …` or
@@ -34,7 +46,7 @@ osbx --no-input run -d claude ~/src/app                        # an agent sandbo
 osbx --no-input create shell . --gpus all -m 16g --cpus 8 -e HF_HOME=/sandbox/.hf
 ```
 
-- The first positional is an agent: `claude`, `codex`, `copilot`, `cursor`,
+- The first positional is an agent: `t3`, `claude`, `codex`, `antigravity`, `copilot`, `cursor`,
   `devin`, `docker-agent`, `droid`, `gemini`, `kiro`, `opencode`, or `shell`
   for a plain bash sandbox. Use `shell` for running your own commands.
 - Workspaces follow: `PATH[:TARGET][:ro]`, repeatable; the first is primary.
@@ -57,8 +69,21 @@ same host path. Everything else the sandbox writes (its home `/sandbox`,
 
 When the gateway cannot bind-mount (a package-installed OpenShell gateway, or
 `--workspace-mode copy`), the workspace is copied to `/sandbox/<dir>`.
-Bring results back with `osbx sync pull SANDBOX`, and push host edits with
-`osbx sync push SANDBOX`.
+Bring results back with `osbx sync pull SANDBOX`, or use
+`osbx sync pull SANDBOX .` from a separate host directory to review a copy.
+Pulls merge matching files and skip Git-ignored output in Git workspaces
+with Bash and Git. Use `--exclude target` to skip Rust build outputs,
+`--no-git-ignore` to include ignored files and `--with-git` for Git metadata.
+Push host edits with `osbx sync push SANDBOX`.
+
+### T3 Code environments
+
+For `agent: t3` in `sbxenv.yaml`, use `osbx env run -d` to start the server
+in the background. Add `--tailcat` to use the trusted CLIProxyAPI server.
+The user enters the temporary Tailcat address at the host prompt. Keep
+the address and pairing link private. Repeat the command to reconnect.
+Use `osbx port ls SANDBOX` to find the host port. Check
+`/.well-known/t3/environment` on that port for HTTP 200 to verify T3 is ready.
 
 ## Run commands
 

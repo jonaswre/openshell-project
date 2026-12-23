@@ -15,7 +15,31 @@ Specification](https://github.com/docker/sandbox-kit-spec). Sandbox
 lifecycle lives in `osbx-lifecycle`, network and secrets in
 `osbx-network-credentials`.
 
-## Use a kit
+## Inside a sandbox
+
+When `SANDBOX_NAME` is set, prepare project files in the workspace.
+Explain which capability the task needs and how to verify it. Ask the user
+to apply the change on the host, substituting the actual sandbox name for
+`app-box`. For example, to allow a dependency host, add
+`.sbx/network/spec.yaml` or merge the host into its existing allow list.
+
+```yaml
+schemaVersion: "2"
+kind: mixin
+name: network
+permissions:
+  network:
+    allow: [packages.example.org]
+```
+
+List `./.sbx/network` under `kits` in the project's `sbxenv.yaml` for new
+environments. Once the files are on the host, the user can run
+`osbx kit validate ./.sbx/network` and `osbx kit add app-box ./.sbx/network`.
+Adding a kit restarts processes. For live network access, see
+`osbx-network-credentials`. Choose a base image with `sandboxOptions.template`
+in `sbxenv.yaml` or `sandbox.image` in a workload kit.
+
+## Use a kit on the host
 
 ```sh
 osbx --no-input run -d claude --kit ./tools-mixin --kit-arg version=1.2

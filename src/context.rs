@@ -21,7 +21,7 @@ pub fn default_profile(agent: &str, home: &str) -> String {
     let rel = match agent {
         "claude" => ".claude/CLAUDE.md",
         "codex" => ".codex/AGENTS.md",
-        "gemini" => ".gemini/GEMINI.md",
+        "gemini" | "antigravity" => ".gemini/GEMINI.md",
         "opencode" => ".config/opencode/AGENTS.md",
         "copilot" => ".copilot/copilot-instructions.md",
         "droid" => ".factory/AGENTS.md",
@@ -52,6 +52,11 @@ pub fn profiles(entries: &[ContextEntry], agent: &str, home: &str, builtin_agent
     };
     if builtin_agent {
         push(default_profile(agent, home));
+        if agent == "t3" {
+            for provider in crate::agents::T3_PROVIDERS {
+                push(default_profile(provider, home));
+            }
+        }
     }
     let explicit: Vec<String> = entries
         .iter()
@@ -176,10 +181,15 @@ pub fn guidance(f: &Facts) -> String {
     let mut g = format!(
         "# osbx sandbox
 
-You are running inside an osbx sandbox named `{n}` (also in `$SANDBOX_NAME`). osbx runs agents in
-NVIDIA OpenShell sandboxes and takes Docker `sbx` command lines. The user runs `osbx` on the host;
-it does not exist in here. Every `osbx` command you ask the user to run for this sandbox must name
-`{n}`; never guess the name from the directory or branch.
+You are running inside an osbx sandbox named `{n}` (also in `$SANDBOX_NAME`). Run project commands
+here. The user runs `osbx` on the host. When a task needs more access, explain what is blocked and
+why, give the user the narrowest host command scoped to `{n}`, then retry the original operation
+once access is granted. Use this name in place of example sandbox names in the osbx skills.
+
+For repeatable project requirements, propose a mixin in `.sbx/<name>/spec.yaml` and list it in
+`sbxenv.yaml` under `kits`. The user can run `osbx kit validate ./.sbx/<name>` and
+`osbx kit add {n} ./.sbx/<name>` on the host. Adding a kit recreates the sandbox and restarts
+processes. Editing a project file alone does not grant access.
 
 - You are an unprivileged user: there is no root and no `sudo`, so `apt-get install` fails. Install
   into user space instead (`uv`, `pip install --user`, `npm install --prefix ~/.local`, binaries in
@@ -251,7 +261,7 @@ API keys in the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GH_TOKEN`, 
 placeholders. The proxy swaps in the real value only on HTTPS requests to that service's hosts, so
 SDKs and CLIs work while the secret never enters the sandbox. Never print, log or copy these
 values, and never ask the user to paste a key. When a service answers 401, ask the user to store the
-secret on the host: `osbx secret set <service>` (e.g. `github`, `openai`, `anthropic`), or
+secret on the host: `osbx secret set --sandbox {n} <service>` (e.g. `github`, `openai`, `anthropic`), or
 `osbx secret set-custom` for other APIs.
 
 ### Ports and host services
@@ -267,17 +277,17 @@ are at `host.openshell.internal:<port>` once the user allows it:
             "
 ## GPUs
 
-This sandbox has no GPU. GPUs are fixed when a sandbox is created: if the task needs one, ask the
-user to recreate it with `--gpus` (`osbx rm {n}`, then `osbx create … --gpus all`).
+This sandbox has no GPU. If the task needs one, ask the user to create a new sandbox with
+`--gpus 1` on the host. Keep `{n}` until work in its home or private workspace is saved.
 "
         ),
         _ => format!(
             "
 ## GPUs
 
-NVIDIA GPUs are passed in (`--gpus {}`): check them with `nvidia-smi`. The image has the CUDA runtime
-and cuDNN but no `nvcc`; install frameworks into a virtual environment (`uv venv && uv pip install
-torch`) and pick wheels for the CUDA version `nvidia-smi` reports. Point model caches (`HF_HOME`,
+This sandbox requested `--gpus {}`. Check device visibility and driver support with `nvidia-smi`.
+Check the image's `CUDA_VERSION` and run `nvcc --version` if compilation is needed. The CUDA version
+in `nvidia-smi` is the driver's maximum. Point model caches (`HF_HOME`,
 `TORCH_HOME`) into the workspace to keep downloads when the sandbox is removed.
 ",
             f.gpus
@@ -325,6 +335,9 @@ mod tests {
     #[test]
     fn profiles_choice() {
         assert_eq!(profiles(&[], "claude", "/sandbox", true), ["/sandbox/.claude/CLAUDE.md"]);
+        assert_eq!(profiles(&[], "t3", "/sandbox", true), [
+            "/sandbox/AGENTS.md", "/sandbox/.claude/CLAUDE.md", "/sandbox/.codex/AGENTS.md", "/sandbox/.gemini/GEMINI.md",
+        ]);
         let mut w = entry("w", true);
         w.filename = Some("AGENTS.md".into());
         assert_eq!(profiles(&[w.clone()], "shell", "/home/agent", false), ["/home/agent/AGENTS.md"]);
@@ -359,6 +372,7 @@ mod tests {
         let f = Facts { name: "claude-app".into(), workdir: "/w/app".into(), mode: WorkspaceMode::Mount, clone: None, gpus: "all".into(), persistent_env: None, mise: false };
         let g = guidance(&f);
         assert!(g.contains("--sandbox claude-app") && g.contains("nvidia-smi") && g.contains("mounted live"));
+        assert!(g.contains("osbx kit add claude-app") && g.contains("osbx secret set --sandbox claude-app"));
         assert!(!g.contains("Environment persistence") && !g.contains("mise"));
         let f = Facts { gpus: "none".into(), clone: Some(("/w/app".into(), "sandbox-claude-app".into())), persistent_env: Some("/sandbox/.p.sh".into()), mise: true, ..f };
         let g = guidance(&f);

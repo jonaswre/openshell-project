@@ -438,7 +438,8 @@ the agent reads at startup:
 |---|---|
 | claude | `~/.claude/CLAUDE.md` |
 | codex | `~/.codex/AGENTS.md` |
-| gemini | `~/.gemini/GEMINI.md` |
+| gemini, antigravity | `~/.gemini/GEMINI.md` |
+| t3 | `~/AGENTS.md` and the Claude Code, Codex and Antigravity profiles above |
 | opencode | `~/.config/opencode/AGENTS.md` |
 | copilot | `~/.copilot/copilot-instructions.md` |
 | droid | `~/.factory/AGENTS.md` |
@@ -472,6 +473,27 @@ osbx env plan       # show what would be created
 osbx env create
 osbx env run
 ```
+
+For an environment with `agent: t3` and the built-in entrypoint, choose how
+to launch T3 from the project directory.
+
+```sh
+osbx env run -d                   # start T3 in the background
+osbx env run --tailcat            # use the trusted CLIProxyAPI server
+osbx env run -d --tailcat         # run T3 and its tunnel in the background
+```
+
+With `-d`, osbx waits for T3's discovery endpoint, prints the local pairing
+link on stderr and the sandbox name on stdout. Repeat the same command to
+get a fresh link for the running server. `osbx stop NAME` stops the server
+and tunnel. For the first Tailcat launch, use the temporary address from
+the [trusted server](#use-a-trusted-cliproxyapi-server-from-a-temporary-gpu-host)
+at the hidden prompt.
+
+An existing sandbox keeps its image even if an initialization command
+builds another one. To switch images, set `sandboxOptions.template` and
+choose a new name, e.g. `osbx env run -d --name dev-cu13`. In copy mode,
+pull the latest work back to the host before creating the new sandbox.
 
 ## Kits
 
@@ -577,9 +599,14 @@ Smaller differences:
 - Hosts that receive credentials are allowed on port 443 only.
 - Sandbox names longer than OpenShell's 19-character limit are mapped to an
   internal ID; every command accepts both.
-- Without workspace bind mounts (a package-installed gateway set up without
-  `--package-gateway`), workspaces are copied to `/sandbox/<dir>`;
-  `osbx sync pull` brings changes back.
+- Without workspace bind mounts, workspaces are copied to `/sandbox/<dir>`.
+  `osbx sync pull NAME` merges files into the original workspace.
+  `osbx sync pull NAME .` merges into the current directory. Matching files
+  can be overwritten. Use a fresh directory to review changes separately.
+  In a Git workspace with Git and Bash, pulls skip ignored files before
+  transfer. Use `--no-git-ignore` to include them, `--with-git` to include
+  `.git`, or `--exclude target` to skip build output even outside Git.
+  Set `TMPDIR` to choose where to stage the transfer.
 - Registry credentials are used for pulls on the host only.
 
 ## Configuration
@@ -761,12 +788,16 @@ or as a Claude Code plugin (in the Claude Code prompt):
 /plugin install osbx-skills@osbx
 ```
 
-To make them available to agents inside sandboxes too, add them to osbx's
-shared skill store:
+The CLI bundles these four skills and installs them when creating a sandbox,
+including on gateways that copy workspaces. T3 gets a copy for each of Claude
+Code, Codex and Antigravity. Agents use the sandbox name in their startup
+instructions to suggest scoped host commands for capabilities they need.
 
-```sh
-osbx skills add jonaswre/openshell-project
-```
+The shared store (`osbx skills ls`) supplies additional skills and overrides
+bundled skills with matching names. With `--skills readwrite`, the provider
+directories mount that store directly, so it also receives the bundled
+skills. Use `--skills off` or `sandboxOptions.skills: "off"` to skip skill
+installation. Sandbox instructions still load.
 
 ## Troubleshooting
 

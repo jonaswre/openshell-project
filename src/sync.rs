@@ -37,27 +37,63 @@ pub fn push(os: &Openshell, rec: &Record, no_git_ignore: bool, with_git: bool) -
     Ok(())
 }
 
-pub fn pull(os: &Openshell, rec: &Record, with_git: bool) -> Result<()> {
+// Filter in the sandbox. OpenShell's download would unpack the entire build
+// tree in TMPDIR before we could skip even one file. Git lists tracked paths
+// even after deletion, so check existence and retain dangling symlinks.
+const PACK_WORKSPACE: &str = r#"set -eu
+filter=$1
+with_git=$2
+shift 2
+if [ "$filter" = true ] && [ -e .git ] && command -v git >/dev/null && command -v bash >/dev/null; then
+    if [ "$with_git" = true ]; then set -- "$@" .git; fi
+    exec bash -o pipefail -c '
+        git ls-files -z --cached --others --exclude-standard |
+        while IFS= read -r -d "" path; do
+            if [[ -e "$path" || -L "$path" ]]; then printf "%s\0" "$path"; fi
+        done | tar -cf - "$@" --null -T -
+    ' bash "$@"
+fi
+if [ "$with_git" = false ]; then set -- "$@" --exclude=./.git; fi
+exec tar -cf - "$@" ."#;
+
+pub fn pull(os: &Openshell, rec: &Record, destination: Option<&Path>, with_git: bool, no_git_ignore: bool, exclude: &[String]) -> Result<()> {
     let w = rec.primary().with_context(|| format!("sandbox {} has no host workspace", rec.name))?;
-    let ws = w.host.clone();
+    let ws = destination.unwrap_or(&w.host);
+    let mut args = s(&[
+        "sandbox", "exec", "--name", &rec.id, "--no-tty", "--no-login-shell", "--workdir", &w.target,
+        "--", "sh", "-c", PACK_WORKSPACE, "sh", &(!no_git_ignore).to_string(), &with_git.to_string(),
+    ]);
+    args.extend(exclude.iter().map(|pattern| format!("--exclude={pattern}")));
+    if os.dry_run {
+        return os.run_ok(&args);
+    }
     let scratch = scratch_dir()?;
-    let dest = scratch.join("out");
     let res = (|| {
-        os.run_ok(&[
-            s(&["sandbox", "download", &rec.id, &w.target]),
-            vec![dest.to_string_lossy().into_owned()],
-        ]
-        .concat())?;
-        if os.dry_run {
-            return Ok(());
-        }
-        let root = download_root(&dest, &ws);
-        let n = copy_tree(&root, &ws, with_git)?;
+        extract_tar(os, &args, &scratch)?;
+        let n = copy_tree(&scratch, ws, with_git)?;
         eprintln!("osbx: updated {n} file(s) in {}", ws.display());
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     res
+}
+
+/// Only merge after both the remote producer and local extractor succeed.
+pub fn extract_tar(os: &Openshell, args: &[String], scratch: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
+    if os.verbose {
+        eprintln!("+ {} | tar -x", crate::openshell::render(&os.bin, args));
+    }
+    let mut remote = os.command(args).stdout(Stdio::piped()).spawn().with_context(|| format!("running {}", os.bin))?;
+    let extract = Command::new("tar").arg("-C").arg(scratch).args(["-xf", "-"]).stdin(remote.stdout.take().unwrap()).status();
+    let status = remote.wait()?;
+    if !extract.context("running tar to unpack sandbox files")?.success() {
+        bail!("failed to unpack sandbox files in {} (check available space and quota or set TMPDIR)", scratch.display());
+    }
+    if !status.success() {
+        bail!("sandbox archive transfer failed ({status})");
+    }
+    Ok(())
 }
 
 fn scratch_dir() -> Result<PathBuf> {
@@ -69,21 +105,6 @@ fn scratch_dir() -> Result<PathBuf> {
         }
     }
     bail!("could not create a scratch directory in {}", base.display())
-}
-
-/// `openshell sandbox download NAME /sandbox/proj out` writes either `out/`
-/// (cp semantics for a missing destination) or `out/proj/`. Accept both.
-pub fn download_root(dest: &Path, ws: &Path) -> PathBuf {
-    if let (Some(base), Ok(rd)) = (ws.file_name(), std::fs::read_dir(dest)) {
-        let entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-        if entries.len() == 1
-            && entries[0].file_name() == base
-            && entries[0].file_type().map(|t| t.is_dir()).unwrap_or(false)
-        {
-            return entries[0].path();
-        }
-    }
-    dest.to_path_buf()
 }
 
 /// Merge `src` into `dst` (overwrite, never delete). Returns files written.
@@ -177,17 +198,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
         assert_eq!(std::fs::read_link(dst.join("link")).unwrap(), Path::new("a/f.txt"));
         assert!(!dst.join(".git").exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn root_detection() {
-        let root = tmp("root");
-        let out = root.join("out");
-        std::fs::create_dir_all(out.join("proj")).unwrap();
-        assert_eq!(download_root(&out, Path::new("/h/proj")), out.join("proj"));
-        std::fs::write(out.join("other"), "").unwrap();
-        assert_eq!(download_root(&out, Path::new("/h/proj")), out);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

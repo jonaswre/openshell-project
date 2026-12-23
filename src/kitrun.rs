@@ -625,6 +625,7 @@ pub fn add(ctx: &Ctx, name: &str, reference: &str, args: Vec<(Option<String>, St
         env: rec.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
         gpus: Some(rec.gpus.clone()).filter(|g| !g.is_empty()),
         template: rec.template.clone(),
+        skills: crate::skills::mode(&rec.skills),
         publish: rec
             .ports
             .iter()

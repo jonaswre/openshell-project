@@ -677,9 +677,12 @@ pub enum EnvCmd {
         common: EnvCommon,
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         clone: Option<bool>,
-        /// Create/start the sandbox without attaching
+        /// Start without attaching. For T3, run the server in the background and print a pairing link
         #[arg(short = 'd', long)]
         detach: bool,
+        /// Connect T3 to a trusted CLIProxyAPI server (Tailcat address on stdin)
+        #[arg(long)]
+        tailcat: bool,
         #[arg(short, long)]
         force: bool,
         #[arg(long)]
@@ -1462,9 +1465,17 @@ pub enum SyncDir {
     /// Copy sandbox workspace changes to the host (merge, never deletes)
     Pull {
         sandbox: String,
+        /// Local destination directory (default: original workspace, use . for the current directory)
+        destination: Option<PathBuf>,
         /// Also copy .git
         #[arg(long)]
         with_git: bool,
+        /// Include Git-ignored files such as build outputs
+        #[arg(long)]
+        no_git_ignore: bool,
+        /// Exclude a tar pattern before transfer, e.g. --exclude target (repeatable)
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
     },
     /// Upload host workspace changes into the sandbox
     Push {

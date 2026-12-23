@@ -15,6 +15,9 @@ pub struct Agent {
     pub services: &'static [&'static str],
 }
 
+/// Providers enabled by the T3 configuration in the agent image.
+pub const T3_PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
+
 pub const AGENTS: &[Agent] = &[
     Agent {
         name: "claude",
